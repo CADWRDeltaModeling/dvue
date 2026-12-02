@@ -38,7 +38,6 @@ from .actions import (
     DownloadDataCatalogAction,
 )
 
-from bokeh.core.properties import field
 from bokeh.models import CustomJS, HoverTool, Range1d
 from bokeh.core.enums import MarkerType
 
@@ -674,6 +673,7 @@ class DataUI(param.Parameterized):
         default=True,
         doc="When enabled, map clicks filter the table rows instead of highlighting them. The map is unaffected by table changes in this mode.",
     )
+    _SIDEBAR_MAP_HEIGHT = 350
     # --- Proxy params: only updated when map_filters_table=False so the map
     # DynamicMap is decoupled from table events while filter mode is active. ---
     _map_sel_proxy = param.List(default=[], precedence=-1)
@@ -691,6 +691,7 @@ class DataUI(param.Parameterized):
         self._station_id_column = station_id_column
         self._initial_map_extent = initial_map_extent
         self._extent_applied_figures = weakref.WeakSet()
+        self._watched_map_sources = weakref.WeakSet()
         super().__init__(**kwargs)
         self._dataui_manager = dataui_manager
         self._dataui_manager._dataui = self  # insert a reference to self in the dataui_manager for progress bar updates for example
@@ -941,19 +942,28 @@ class DataUI(param.Parameterized):
                 crs=crs,
             )
         if show_color_by:
-            if color_column is not None:
+            has_color_column = color_column is not None and color_column in [
+                d.name for d in self._map_features.dimensions()
+            ]
+            if color_column is not None and not has_color_column:
+                # Empty fallback element without the color column.
+                color_spec = "blue"
+            elif has_color_column:
+                # The column holds literal colors, so HoloViews emits a plain Bokeh
+                # field spec (no color mapper) on every glyph variant, including the
+                # selection/nonselection/hover copies.
+                color_spec = dim(color_column)
+            else:
+                color_spec = None
+            if color_spec is not None:
                 if isinstance(self._map_features, gv.Points):
-                    self._map_features = self._map_features.opts(color="blue")
+                    self._map_features = self._map_features.opts(color=color_spec)
                 elif isinstance(self._map_features, gv.Path):
-                    self._map_features = self._map_features.opts(
-                        line_color="blue"
-                    )
+                    self._map_features = self._map_features.opts(line_color=color_spec)
                 elif isinstance(self._map_features, gv.Polygons):
-                    self._map_features = self._map_features.opts(
-                        fill_color="blue"
-                    )
+                    self._map_features = self._map_features.opts(fill_color=color_spec)
                 else:
-                    self._map_features = self._map_features.opts(color="blue")
+                    self._map_features = self._map_features.opts(color=color_spec)
             else:
                 # Named colormap string (e.g. "Category10", "Viridis") — HoloViews
                 # routes this through a proper Bokeh ColorMapper, which is accepted.
@@ -1137,18 +1147,28 @@ class DataUI(param.Parameterized):
                     hooks=[self._make_initial_extent_hook(initial_extent)],
                 )
             self._map_features = self._map_features.opts(**map_opts)
-        main_map_pane = getattr(self, "_main_map_pane", None)
-        if main_map_pane is not None:
-            main_map_pane.object = self._render_main_map_figure(
-                self._tmap * self._map_features
+        self._station_select.source = self._map_features
+        panes = [
+            (pane, height)
+            for pane, height in (
+                (getattr(self, "_main_map_pane", None), None),
+                (getattr(self, "_sidebar_map_pane", None), self._SIDEBAR_MAP_HEIGHT),
+                (getattr(self, "_mobile_map_pane", None), self._SIDEBAR_MAP_HEIGHT),
             )
-            self._main_station_select.source = self._map_features
-        for pane_name in ("_sidebar_map_pane", "_mobile_map_pane"):
-            map_pane = getattr(self, pane_name, None)
-            if map_pane is not None:
-                map_pane.object = self._render_main_map_figure(
-                    self._tmap * self._map_features
+            if pane is not None
+        ]
+        if panes:
+            # Render every map first and link their data sources so a selection
+            # made on any of them is shown on all of them.
+            figures = [
+                self._render_main_map_figure(
+                    self._tmap * self._map_features, height=height
                 )
+                for _, height in panes
+            ]
+            self._link_map_figures(*figures)
+            for (pane, _), figure in zip(panes, figures):
+                pane.object = figure
         return self._map_features
 
     # ------------------------------------------------------------------
@@ -2130,43 +2150,32 @@ class DataUI(param.Parameterized):
                         sizing_mode="stretch_both", dynamic=True)
             ]
 
-    def _render_main_map_figure(self, map_object):
-        """Render the central map and install fixed initial Bokeh ranges."""
-        main_station_select = getattr(self, "_main_station_select", None)
-        if main_station_select is None:
-            main_station_select = streams.Selection1D(source=self._map_features)
-            main_station_select.param.watch_values(
-                self.select_data_catalog, "index"
-            )
-            self._main_station_select = main_station_select
-        else:
-            main_station_select.source = self._map_features
-        self._main_map_plot = hv.renderer("bokeh").get_plot(map_object)
+    def _wire_station_select(self):
+        """Route map selection events to the table filter logic (once)."""
+        if getattr(self, "_station_select_wired", False):
+            return
+        self._station_select.param.watch_values(self.select_data_catalog, "index")
+        self._station_select_wired = True
+
+    def _render_main_map_figure(self, map_object, height=None):
+        """Render a map figure and install fixed initial Bokeh ranges.
+
+        *height* sizes a compact (sidebar) map; ``None`` gives the display map.
+        """
+        station_select = self._station_select
+        station_select.source = self._map_features
+        # Kept as an alias for callers that predate the single shared stream.
+        self._main_station_select = station_select
+        self._wire_station_select()
+        # HoloViews pushes an empty index into the selection stream while it
+        # initialises a plot.  That is not a user deselect, so it must not clear
+        # the map filter (and the table selection) when a map is re-rendered.
+        with param.discard_events(station_select):
+            self._main_map_plot = hv.renderer("bokeh").get_plot(map_object)
         self._main_map_plot.apply_ranges = False
         for subplot in getattr(self._main_map_plot, "subplots", {}).values():
             subplot.apply_ranges = False
         figure = self._main_map_plot.state
-        for renderer in figure.renderers:
-            glyph = getattr(renderer, "glyph", None)
-            source = getattr(renderer, "data_source", None)
-            if glyph is None or source is None:
-                continue
-            color_field = next(
-                (
-                    name
-                    for name in source.data
-                    if name == "_dvue_color"
-                    or name.endswith("__dvue_color")
-                ),
-                None,
-            )
-            if color_field is None:
-                continue
-            concrete_color = field(color_field)
-            if hasattr(glyph, "fill_color"):
-                glyph.fill_color = concrete_color
-            if hasattr(glyph, "line_color"):
-                glyph.line_color = concrete_color
         initial_extent = self._project_initial_map_extent()
         if initial_extent is not None:
             xmin, ymin, xmax, ymax = initial_extent
@@ -2200,8 +2209,11 @@ class DataUI(param.Parameterized):
             x_range.js_on_change("end", settle_code)
             y_range.js_on_change("start", settle_code)
             y_range.js_on_change("end", settle_code)
-            figure.sizing_mode = "scale_width"
-            figure.aspect_ratio = 3.1
+            if height is None:
+                figure.sizing_mode = "stretch_both"
+            else:
+                figure.sizing_mode = "stretch_width"
+                figure.height = height
             fit_code = CustomJS(
                 args=dict(
                     figure=figure,
@@ -2226,21 +2238,59 @@ class DataUI(param.Parameterized):
         self._attach_main_map_selection(figure)
         return figure
 
+    @staticmethod
+    def _glyph_renderers(figure):
+        """Return the renderers of *figure* that carry station data."""
+        return [
+            renderer
+            for renderer in figure.renderers
+            if getattr(renderer, "data_source", None) is not None
+            and getattr(renderer, "glyph", None) is not None
+        ]
+
+    def _link_map_figures(self, primary, *others):
+        """Make *others* share the station data sources of *primary*.
+
+        A Bokeh ``ColumnDataSource`` owns the selection state, so figures that
+        share one stay in sync in the browser (the sidebar and display maps
+        select the same stations) and the selection is reported once.
+        """
+        primary_renderers = self._glyph_renderers(primary)
+        for other in others:
+            if other is primary:
+                continue
+            other_renderers = self._glyph_renderers(other)
+            if len(other_renderers) != len(primary_renderers):
+                continue
+            for source_renderer, target_renderer in zip(primary_renderers, other_renderers):
+                source = source_renderer.data_source
+                target = target_renderer.data_source
+                if set(source.data) == set(target.data) and all(
+                    len(source.data[name]) == len(target.data[name])
+                    for name in source.data
+                ):
+                    target_renderer.data_source = source
+
     def _attach_main_map_selection(self, figure):
         """Forward direct Bokeh glyph selections to the table filter logic."""
         self._main_bokeh_selection_callbacks = []
         id_col = self._station_id_column
         if not id_col:
             return
-        for renderer in figure.renderers:
-            source = getattr(renderer, "data_source", None)
-            if source is None or id_col not in getattr(source, "data", {}):
+        watched = self._watched_map_sources
+        for renderer in self._glyph_renderers(figure):
+            source = renderer.data_source
+            if id_col not in getattr(source, "data", {}) or source in watched:
                 continue
+            watched.add(source)
 
-            def _selected(attr, old, new, selection=source.selected):
-                indices = list(new or selection.indices or [])
+            def _selected(attr, old, new):
+                indices = list(new or [])
                 if indices:
                     self.select_data_catalog(indices)
+                elif old and self.map_filters_table:
+                    # The user deselected on the map: drop the map filter.
+                    self._clear_map_filter()
 
             self._main_bokeh_selection_callbacks.append(_selected)
             source.selected.on_change("indices", _selected)
@@ -2257,10 +2307,14 @@ class DataUI(param.Parameterized):
         map_figure = self._render_main_map_figure(
             self._tmap * self._map_features
         )
+        sidebar_pane = getattr(self, "_sidebar_map_pane", None)
+        if sidebar_pane is not None:
+            self._link_map_figures(sidebar_pane.object, map_figure)
         map_display = pn.pane.Bokeh(
             map_figure,
-            sizing_mode="scale_width",
-            min_height=400,
+            sizing_mode="stretch_both",
+            min_height=300,
+            margin=(0, 5, 12, 0),
         )
         self._main_map_pane = map_display
         if isinstance(tabs, pn.Tabs):
@@ -2450,7 +2504,7 @@ class DataUI(param.Parameterized):
                 )
 
             self._station_select.source = self._map_features
-            self._station_select.param.watch_values(self.select_data_catalog, "index")
+            self._wire_station_select()
             map_parameter_names = [
                 "show_map_colors",
                 "map_color_category",
@@ -2509,23 +2563,19 @@ class DataUI(param.Parameterized):
 
             base_map = self._apply_initial_map_extent(self._tmap)
             sidebar_map_figure = self._render_main_map_figure(
-                base_map * self._map_features
+                base_map * self._map_features, height=self._SIDEBAR_MAP_HEIGHT
             )
+            main_map_pane = getattr(self, "_main_map_pane", None)
+            if main_map_pane is not None:
+                self._link_map_figures(main_map_pane.object, sidebar_map_figure)
             self._sidebar_map_pane = pn.pane.Bokeh(
                 sidebar_map_figure,
                 sizing_mode="stretch_width",
-                min_height=250,
-                height=350,
+                height=self._SIDEBAR_MAP_HEIGHT,
             )
             map_view = pn.Column(
                 pn.Row(map_display_btn, pn.layout.HSpacer(), map_tooltip),
-                # Map pane: fixed portion of the sidebar height.
-                pn.Column(
-                    self._sidebar_map_pane,
-                    sizing_mode="stretch_width",
-                    min_height=250,
-                    height=350,
-                ),
+                self._sidebar_map_pane,
                 # Options live in their own scrollable area below the map.
                 pn.Column(
                     map_options_card,
@@ -2613,6 +2663,7 @@ class DataUI(param.Parameterized):
             title=title,
             sidebar=[sidebar_view],
             sidebar_width=400,
+            sidebar_open=False,
             sidebar_variant="auto",
             main=[self._main_view, self._get_modal()],
             header=header,
@@ -2748,7 +2799,7 @@ class DataUI(param.Parameterized):
                 )
 
             self._station_select.source = self._map_features
-            self._station_select.param.watch_values(self.select_data_catalog, "index")
+            self._wire_station_select()
             map_parameter_names = [
                 "show_map_colors",
                 "map_color_category",
@@ -2796,10 +2847,11 @@ class DataUI(param.Parameterized):
                 self._render_main_map_figure(
                     self._apply_initial_map_extent(
                         self._tmap * self._map_features
-                    )
+                    ),
+                    height=self._SIDEBAR_MAP_HEIGHT,
                 ),
                 sizing_mode="stretch_width",
-                height=350,
+                height=self._SIDEBAR_MAP_HEIGHT,
             )
             # Touch-friendly map — tap only, no lasso/box
             map_card = pn.Card(

@@ -6,7 +6,8 @@ import holoviews as hv
 import panel as pn
 import panel_material_ui as pmui
 import pytest
-from bokeh.models import Range1d
+from bokeh.core.property.vectorization import Field
+from bokeh.models import ColorMapper, Range1d
 from bokeh.plotting import figure
 from shapely.geometry import Point
 
@@ -16,7 +17,7 @@ from dvue.tsdataui import TimeSeriesDataUIManager
 
 
 class _Manager(TimeSeriesDataUIManager):
-    def __init__(self, disclaimer=None, with_map=False, **kwargs):
+    def __init__(self, disclaimer=None, with_map=False, c_values=("EC", "EC"), **kwargs):
         reader = InMemoryDataReferenceReader(pd.DataFrame({"value": [1.0, 2.0]}))
         cat = DataCatalog(
             primary_key=["name"],
@@ -31,7 +32,7 @@ class _Manager(TimeSeriesDataUIManager):
                     reader=reader,
                     name=f"ref_{i}",
                     B=f"STA{i}",
-                    C="EC",
+                    C=c_values[i],
                     **attrs,
                 )
             )
@@ -88,6 +89,7 @@ class TestCreateView:
         _button(page.header, "About App")
         assert all(getattr(h, "label", None) != "Disclaimer" for h in page.header)
         assert page.sidebar_variant == "auto"
+        assert page.sidebar_open is False
         assert page.sidebar_width == 400
         assert ui._sidebar_tabs.active == 3
 
@@ -145,10 +147,10 @@ class TestCreateView:
         assert len(ui._dfmapcat) == 2
         assert len(ui._map_source_df) == 2
         assert isinstance(ui._main_map_pane, pn.pane.Bokeh)
-        assert ui._main_map_pane.sizing_mode == "scale_width"
-        assert ui._main_map_pane.object.sizing_mode == "scale_width"
+        assert ui._main_map_pane.sizing_mode == "stretch_both"
+        assert ui._main_map_pane.object.sizing_mode == "stretch_both"
         assert ui._main_map_pane.object.match_aspect is False
-        assert ui._main_map_pane.object.aspect_ratio == pytest.approx(3.1)
+        assert ui._main_map_pane.object.aspect_ratio is None
         assert ui._main_map_plot.apply_ranges is False
         assert all(not subplot.apply_ranges for subplot in ui._main_map_plot.subplots.values())
         x_span = ui._main_map_pane.object.x_range.end - ui._main_map_pane.object.x_range.start
@@ -179,10 +181,10 @@ class TestCreateView:
     def test_map_uses_bokeh_panes_with_latest_holoviz_stack(self):
         class ConcreteColorManager(_Manager):
             def get_name_to_color(self):
-                return {"C": {"EC": "#1f77b4"}}
+                return {"C": {"EC": "#1f77b4", "FLOW": "#ff7f0e"}}
 
         ui = dataui.DataUI(
-            ConcreteColorManager(with_map=True),
+            ConcreteColorManager(with_map=True, c_values=("EC", "FLOW")),
             initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
         )
         page = ui.create_view()
@@ -193,12 +195,23 @@ class TestCreateView:
             isinstance(pane, pn.pane.HoloViews)
             for pane in page.select(pn.pane.HoloViews)
         )
-        scatter = next(
-            renderer.glyph
+        scatter_renderer = next(
+            renderer
             for renderer in ui._main_map_pane.object.renderers
             if hasattr(getattr(renderer, "glyph", None), "fill_color")
         )
-        assert scatter.fill_color.field.endswith("_dvue_color")
+        # Literal colors are plain Bokeh fields (no color mapper) on every glyph
+        # variant, so selection and hover states keep the station colors.
+        for glyph in (
+            scatter_renderer.glyph,
+            scatter_renderer.selection_glyph,
+            scatter_renderer.nonselection_glyph,
+        ):
+            assert isinstance(glyph.fill_color, Field)
+            assert not isinstance(glyph.fill_color.transform, ColorMapper)
+            assert "#1f77b4" in list(
+                scatter_renderer.data_source.data[glyph.fill_color.field]
+            )
 
     def test_sidebar_map_updates_without_holoviews_dynamic_map(
         self,
@@ -214,6 +227,38 @@ class TestCreateView:
 
         assert ui._sidebar_map_pane.object is not before
 
+    def test_sidebar_map_has_compact_fixed_height(self):
+        ui = dataui.DataUI(
+            _Manager(with_map=True),
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+        ui.create_view()
+
+        figure_ = ui._sidebar_map_pane.object
+        assert figure_.sizing_mode == "stretch_width"
+        assert figure_.height == dataui.DataUI._SIDEBAR_MAP_HEIGHT
+        assert figure_.aspect_ratio is None
+
+    def test_display_and_sidebar_maps_share_selection(self):
+        ui = dataui.DataUI(
+            _Manager(with_map=True),
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+        ui.create_view()
+
+        def station_source(pane):
+            return next(
+                renderer.data_source
+                for renderer in pane.object.renderers
+                if "__x__" in getattr(getattr(renderer, "data_source", None), "data", {})
+            )
+
+        assert station_source(ui._main_map_pane) is station_source(ui._sidebar_map_pane)
+
+        # Re-rendering (here via a color change) keeps the maps linked.
+        ui.show_map_colors = False
+        assert station_source(ui._main_map_pane) is station_source(ui._sidebar_map_pane)
+
     def test_main_map_selection_filters_table(self):
         ui = dataui.DataUI(
             _Manager(with_map=True),
@@ -228,20 +273,33 @@ class TestCreateView:
         assert ui.display_table.value["B"].tolist() == ["STA0"]
 
         ui._clear_map_filter()
-        main_figure = ui._main_map_pane.object
-        station_source = next(
-            renderer.data_source
-            for renderer in main_figure.renderers
-            if "B" in getattr(getattr(renderer, "data_source", None), "data", {})
-        )
-        ui._main_bokeh_selection_callbacks[-1](
-            "indices",
-            [],
-            [1],
-            station_source.selected,
-        )
+        ui._main_bokeh_selection_callbacks[-1]("indices", [], [1])
         assert ui._map_filter_station_ids == {"STA1"}
         assert ui.display_table.value["B"].tolist() == ["STA1"]
+
+        # Deselecting on the map drops the map filter again.
+        ui._main_bokeh_selection_callbacks[-1]("indices", [1], [])
+        assert ui._map_filter_station_ids is None
+        assert ui.display_table.value["B"].tolist() == ["STA0", "STA1"]
+
+    def test_rerendering_maps_keeps_map_filter_and_row_selection(self):
+        ui = dataui.DataUI(
+            _Manager(with_map=True),
+            station_id_column="B",
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+        ui.create_view()
+        ui._station_select.event(index=[0])
+        ui.display_table.selection = [0]
+        assert not any(b.disabled for b in ui._selection_required_buttons)
+
+        # A table filter change re-renders both maps; HoloViews reports an empty
+        # selection while initialising the new plots, which must be ignored.
+        ui._map_filter_proxy += 1
+
+        assert ui._map_filter_station_ids == {"STA0"}
+        assert list(ui.display_table.selection) == [0]
+        assert not any(b.disabled for b in ui._selection_required_buttons)
 
 
 class TestAddHeaderButtons:
