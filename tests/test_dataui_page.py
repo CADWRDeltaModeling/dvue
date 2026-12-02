@@ -151,6 +151,9 @@ class TestCreateView:
         assert ui._main_map_pane.object.sizing_mode == "stretch_both"
         assert ui._main_map_pane.object.match_aspect is False
         assert ui._main_map_pane.object.aspect_ratio is None
+        assert isinstance(ui._main_map_layout, pn.Row)
+        assert ui._main_map_layout.objects[-1].width == dataui.DataUI._DISPLAY_MAP_RIGHT_GUTTER
+        assert tabs.objects[0] is ui._main_map_layout
         assert ui._main_map_plot.apply_ranges is False
         assert all(not subplot.apply_ranges for subplot in ui._main_map_plot.subplots.values())
         x_span = ui._main_map_pane.object.x_range.end - ui._main_map_pane.object.x_range.start

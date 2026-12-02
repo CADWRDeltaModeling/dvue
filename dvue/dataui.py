@@ -674,6 +674,7 @@ class DataUI(param.Parameterized):
         doc="When enabled, map clicks filter the table rows instead of highlighting them. The map is unaffected by table changes in this mode.",
     )
     _SIDEBAR_MAP_HEIGHT = 350
+    _DISPLAY_MAP_RIGHT_GUTTER = 48
     # --- Proxy params: only updated when map_filters_table=False so the map
     # DynamicMap is decoupled from table events while filter mode is active. ---
     _map_sel_proxy = param.List(default=[], precedence=-1)
@@ -2314,17 +2315,26 @@ class DataUI(param.Parameterized):
             map_figure,
             sizing_mode="stretch_both",
             min_height=300,
-            margin=(0, 5, 12, 0),
+            margin=(0, 0, 12, 0),
         )
         self._main_map_pane = map_display
+        self._main_map_layout = pn.Row(
+            map_display,
+            pn.layout.Spacer(
+                width=self._DISPLAY_MAP_RIGHT_GUTTER,
+                sizing_mode="fixed",
+            ),
+            sizing_mode="stretch_both",
+            margin=0,
+        )
         if isinstance(tabs, pn.Tabs):
-            tabs.insert(0, ("Interactive Map", map_display))
+            tabs.insert(0, ("Interactive Map", self._main_map_layout))
             tabs.active = 0
         else:
             self._tab_count = 0
             self._display_panel.objects = [
                 pn.Tabs(
-                    ("Interactive Map", map_display),
+                    ("Interactive Map", self._main_map_layout),
                     closable=True,
                     sizing_mode="stretch_both",
                     dynamic=True,
