@@ -52,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 _handler_installed = False  # guard against double-patching
 
+# Identifies this server process in /health and /ready responses (``boot=<epoch>``)
+# so a deploy script can tell a freshly started app from the old instance that is
+# still answering while the platform swaps containers.
+_PROCESS_BOOT = int(time.time())
+
 # Substrings (matched case-insensitively against the User-Agent) used by Azure
 # App Service for its own requests: Always On pings ("AlwaysOn"), Health check
 # pings ("HealthCheck/1.0") and the container warm-up probe
@@ -121,11 +126,13 @@ def health_patterns(path: str = "/health", ready_path: "str | None" = None, is_r
     """
     from tornado.web import RequestHandler
 
+    boot = f"boot={_PROCESS_BOOT}"
+
     class _HealthHandler(RequestHandler):
         def get(self):
             self.set_header("Cache-Control", "no-store")
             self.set_header("Content-Type", "text/plain; charset=utf-8")
-            self.write("ok")
+            self.write(f"ok {boot}")
 
         def head(self):
             self.set_header("Cache-Control", "no-store")
@@ -143,7 +150,7 @@ def health_patterns(path: str = "/health", ready_path: "str | None" = None, is_r
                 self.set_status(200 if ready else 503)
                 self.set_header("Cache-Control", "no-store")
                 self.set_header("Content-Type", "text/plain; charset=utf-8")
-                return detail or ("ready" if ready else "warming")
+                return f"{detail or ('ready' if ready else 'warming')} {boot}"
 
             def get(self):
                 self.write(self._answer())

@@ -258,7 +258,7 @@ def test_health_route_is_a_plain_tornado_handler():
 
         def runTest(self):
             response = self.fetch("/health")
-            assert response.code == 200 and response.body == b"ok"
+            assert response.code == 200 and response.body == f"ok boot={sp._PROCESS_BOOT}".encode()
             assert self.fetch("/health", method="HEAD").code == 200
 
     case = _Case()
@@ -292,7 +292,7 @@ def test_ready_route_reports_warm_up_state():
             assert cold.code == 503 and b"restoring cache" in cold.body
             state["ready"] = True
             warm = self.fetch("/ready")
-            assert warm.code == 200 and warm.body == b"ready"
+            assert warm.code == 200 and warm.body == f"ready boot={sp._PROCESS_BOOT}".encode()
             assert self.fetch("/ready", method="HEAD").code == 200
 
     case = _Case()
