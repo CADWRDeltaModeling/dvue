@@ -680,6 +680,63 @@ class DataUI(param.Parameterized):
     _map_sel_proxy = param.List(default=[], precedence=-1)
     _map_filter_proxy = param.Integer(default=0, precedence=-1)
 
+    # Bumped whenever user-visible state changes that has no param of its own
+    # (map filter, plots opened); session persistence watches it.
+    _state_version = param.Integer(default=0, precedence=-1)
+
+    # DataUI params saved by :func:`dvue.session_persistence.snapshot`.
+    _PERSIST_PARAMS = (
+        "view_type",
+        "query",
+        "use_regex_filter",
+        "map_color_category",
+        "show_map_colors",
+        "map_marker_category",
+        "show_map_markers",
+        "map_non_selection_alpha",
+        "map_point_size",
+        "map_filters_table",
+    )
+    # Plots/tables opened from the action bar, replayed after a reload.
+    _MAX_DISPLAY_HISTORY = 5
+
+    def notify_state_changed(self):
+        """Tell session persistence that something worth saving changed."""
+        self._state_version += 1
+
+    def selected_row_keys(self):
+        """Stable keys (catalog ``name`` or index label) of the selected table rows."""
+        table = getattr(self, "display_table", None)
+        if table is None or not table.selection:
+            return []
+        labels = table.value.index[list(table.selection)]
+        if "name" in self._dfcat.columns:
+            return self._dfcat["name"].reindex(labels).tolist()
+        return labels.tolist()
+
+    def positions_for_row_keys(self, keys):
+        """Table row positions for the :meth:`selected_row_keys` *keys* (missing ones dropped)."""
+        table = getattr(self, "display_table", None)
+        if table is None or not keys:
+            return []
+        labels = table.value.index
+        if "name" in self._dfcat.columns:
+            names = self._dfcat["name"].reindex(labels).tolist()
+        else:
+            names = labels.tolist()
+        wanted = set(keys)
+        return [i for i, name in enumerate(names) if name in wanted]
+
+    def record_display_action(self, action_name):
+        """Remember a plot/table action so a reload can open it again."""
+        keys = self.selected_row_keys()
+        if not keys:
+            return
+        history = self._display_history
+        history.append({"action": action_name, "keys": keys})
+        del history[: -self._MAX_DISPLAY_HISTORY]
+        self.notify_state_changed()
+
     def __init__(
         self,
         dataui_manager,
@@ -708,6 +765,8 @@ class DataUI(param.Parameterized):
         self._dfmapcat = self._get_map_catalog()
         self._map_filter_station_ids = None
         self._dfcat_before_map_filter = None
+        self._display_history = []
+        self._replayable_actions = {}
 
         if isinstance(self._dfcat, gpd.GeoDataFrame):
             from .tile_sources import get_carto_tile_source
@@ -1345,6 +1404,7 @@ class DataUI(param.Parameterized):
         # in actions always refers to the correct rows.
         self._dfcat = filtered
         self.display_table.param.update(value=self._get_table_df_for_display(filtered), selection=[])
+        self.notify_state_changed()
 
     def _clear_map_filter(self):
         """Restore the pre-filter catalog and table."""
@@ -1355,6 +1415,7 @@ class DataUI(param.Parameterized):
             self._dfcat = self._dfcat_before_map_filter
             self._dfcat_before_map_filter = None
         self.display_table.param.update(value=self._get_table_df_for_display(self._dfcat), selection=[])
+        self.notify_state_changed()
 
     def _apply_map_filter(self, index):
         """Filter the table to map features at *index*; clear filter on empty click."""
@@ -1551,8 +1612,16 @@ class DataUI(param.Parameterized):
                     self._selection_required_buttons.append(button)
 
                 # For regular buttons, we can use a function factory to create a proper closure
-                def create_click_handler(current_action):
+                replayable = isinstance(
+                    getattr(action["callback"], "__self__", None), PlotAction
+                )
+                if replayable:
+                    self._replayable_actions[action["name"]] = action["callback"]
+
+                def create_click_handler(current_action, replayable=replayable):
                     def on_click(event):
+                        if replayable:
+                            self.record_display_action(current_action["name"])
                         current_action["callback"](event, self)
 
                     return on_click

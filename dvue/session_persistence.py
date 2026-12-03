@@ -232,11 +232,66 @@ def install_session_handler(
 _TTL = 30 * 24 * 3600  # 30-day diskcache TTL
 
 
+_SCALARS = (bool, int, float, str, type(None))
+
+
+def _plain(value):
+    """*value* as plain picklable Python data, or ``_SKIP`` when it is not."""
+    if isinstance(value, _SCALARS):
+        return value
+    if isinstance(value, (list, tuple)):
+        items = [_plain(v) for v in value]
+        return _SKIP if any(i is _SKIP for i in items) else items
+    if hasattr(value, "item") and not hasattr(value, "__len__"):  # numpy scalar
+        return _plain(value.item())
+    return _SKIP
+
+
+_SKIP = object()
+
+
+def manager_persist_params(mgr) -> list:
+    """Names of the manager params a reload should bring back.
+
+    The transform/display params of ``TimeSeriesDataUIManager`` (its URL-sync
+    map) plus whatever the application lists in ``_PERSIST_PARAMS``.
+    ``time_range`` is saved separately.
+    """
+    names = list(getattr(mgr, "_URL_PARAM_MAP", {}))
+    names += [n for n in getattr(mgr, "_PERSIST_PARAMS", ()) if n not in names]
+    return [n for n in names if n != "time_range" and n in mgr.param]
+
+
+def _param_values(obj, names) -> dict:
+    values = {}
+    for name in names:
+        if name not in obj.param:
+            continue
+        value = _plain(getattr(obj, name))
+        if value is not _SKIP:
+            values[name] = value
+    return values
+
+
+def _apply_params(obj, values) -> None:
+    """Set each saved value, skipping ones the param no longer accepts."""
+    for name, value in (values or {}).items():
+        if name not in obj.param or obj.param[name].constant or obj.param[name].readonly:
+            continue
+        try:
+            setattr(obj, name, value)
+        except Exception:
+            logger.debug(
+                "dvue.session_persistence: could not restore %s=%r", name, value,
+                exc_info=True,
+            )
+
+
 def snapshot(mgr, ui) -> dict:
     """Return a picklable dict of the current UI state for diskcache storage.
 
-    Only plain Python values are stored (ISO date strings, int lists) — no
-    live Panel/HoloViews/Bokeh objects, which are not meaningfully picklable.
+    Only plain Python values are stored (ISO date strings, scalars, lists of
+    catalog row names) — no live Panel/HoloViews/Bokeh objects.
 
     Parameters
     ----------
@@ -248,10 +303,17 @@ def snapshot(mgr, ui) -> dict:
     Returns
     -------
     dict
-        ``{"time_range": [iso_start, iso_end] | None, "selection": [int, ...]}``
+        ``time_range`` and ``selection`` (row positions, kept for older
+        entries) plus ``mgr_params`` / ``ui_params`` (transform and display
+        options), ``selection_keys`` (row names), ``map_filter_ids``,
+        ``sidebar_tab`` and ``display_history`` (plots opened from the action
+        bar).
     """
     tr = getattr(mgr, "time_range", None)
     tbl = getattr(ui, "display_table", None)
+    tabs = getattr(ui, "_sidebar_tabs", None)
+    map_ids = getattr(ui, "_map_filter_station_ids", None)
+    map_ids = _plain(sorted(map_ids, key=str)) if map_ids is not None else None
     return {
         "time_range": (
             [pd.Timestamp(tr[0]).isoformat(), pd.Timestamp(tr[1]).isoformat()]
@@ -259,21 +321,29 @@ def snapshot(mgr, ui) -> dict:
             else None
         ),
         "selection": list(tbl.selection or []) if tbl is not None else [],
+        "selection_keys": _plain(ui.selected_row_keys()) if hasattr(ui, "selected_row_keys") else [],
+        "mgr_params": _param_values(mgr, manager_persist_params(mgr)),
+        "ui_params": _param_values(ui, getattr(ui, "_PERSIST_PARAMS", ())),
+        "map_filter_ids": None if map_ids is _SKIP else map_ids,
+        "sidebar_tab": getattr(tabs, "active", None),
+        "display_history": [
+            {"action": h["action"], "keys": _plain(h["keys"])}
+            for h in getattr(ui, "_display_history", [])
+            if _plain(h["keys"]) is not _SKIP
+        ],
     }
 
 
 def restore(mgr, saved: dict) -> None:
     """Apply a diskcache *saved* dict to a freshly created manager.
 
+    Call this *before* the ``DataUI`` is built: the manager's params (time
+    range, transforms, and application filters such as the repository level)
+    shape the catalog and the widgets.  Use :func:`restore_ui` afterwards for
+    the table, map and plots.
+
     Safe for managers without a ``time_range`` param (e.g. those that extend
     ``DataUIManager`` directly rather than ``TimeSeriesDataUIManager``).
-
-    Parameters
-    ----------
-    mgr:
-        Freshly constructed ``DataUIManager`` instance.
-    saved:
-        Dict previously produced by :func:`snapshot`.
     """
     tr = saved.get("time_range")
     if tr and "time_range" in mgr.param:
@@ -287,6 +357,102 @@ def restore(mgr, saved: dict) -> None:
                 "dvue.session_persistence: could not restore time_range",
                 exc_info=True,
             )
+    _apply_params(mgr, saved.get("mgr_params"))
+
+
+def restore_ui(ui, saved: dict) -> None:
+    """Bring a freshly built ``DataUI`` back to the state in *saved*.
+
+    Restores the view options, the map filter, the table selection, the active
+    sidebar tab and re-opens the plots that were showing.  Plots load in the
+    background, one after another, so they reappear in their original order.
+    """
+    if not saved:
+        return
+    _apply_params(ui, saved.get("ui_params"))
+    ids = saved.get("map_filter_ids")
+    if ids and getattr(ui, "map_filters_table", False):
+        try:
+            ui._map_filter_station_ids = set(ids)
+            ui._refresh_table_with_map_filter()
+        except Exception:
+            logger.debug("dvue.session_persistence: could not restore map filter", exc_info=True)
+    keys = saved.get("selection_keys")
+    tabs = getattr(ui, "_sidebar_tabs", None)
+    tab = saved.get("sidebar_tab")
+    if tabs is not None and isinstance(tab, int) and 0 <= tab < len(tabs):
+        tabs.active = tab
+    history = saved.get("display_history") or []
+    if history and getattr(ui, "_replayable_actions", None):
+        ui._display_history = [dict(h) for h in history]
+    else:
+        history = []
+
+    async def _restore_selection_and_plots():
+        # Setting the selection while the browser is still building the table
+        # raises client-side errors, so let the first render finish.
+        import asyncio
+
+        await asyncio.sleep(_CLIENT_RENDER_DELAY)
+        if history:
+            await _replay_display(ui, history, keys or [])
+        elif keys:
+            positions = ui.positions_for_row_keys(keys)
+            if positions:
+                ui.display_table.selection = positions
+
+    if keys or history:
+        _run_async(_restore_selection_and_plots)
+
+
+def _run_async(coroutine_function) -> None:
+    """Schedule *coroutine_function* on the session's event loop."""
+    pn.state.execute(coroutine_function)
+
+
+_CLIENT_RENDER_DELAY = 1.5  # seconds
+
+
+async def _replay_display(ui, history, final_keys, timeout=120.0):
+    """Re-open the saved plots in order, then put the selection back."""
+    import asyncio
+
+    for entry in history:
+        callback = ui._replayable_actions.get(entry["action"])
+        positions = ui.positions_for_row_keys(entry["keys"])
+        if callback is None or not positions:
+            continue
+        ui.display_table.selection = positions
+        callback(None, ui)
+        waited = 0.0
+        await asyncio.sleep(0.3)
+        while ui._display_panel.loading and waited < timeout:
+            await asyncio.sleep(0.3)
+            waited += 0.3
+    ui.display_table.selection = ui.positions_for_row_keys(final_keys)
+
+
+def attach_autosave(mgr, ui, save) -> None:
+    """Call ``save(snapshot(mgr, ui))`` whenever the persisted state changes."""
+    def _save(*_events):
+        try:
+            save(snapshot(mgr, ui))
+        except Exception:
+            logger.debug("dvue.session_persistence: autosave failed", exc_info=True)
+
+    manager_names = manager_persist_params(mgr)
+    if "time_range" in mgr.param:
+        manager_names.append("time_range")
+    mgr.param.watch(_save, manager_names)
+    ui.param.watch(
+        _save,
+        [n for n in getattr(ui, "_PERSIST_PARAMS", ()) if n in ui.param] + ["_state_version"],
+    )
+    if getattr(ui, "display_table", None) is not None:
+        ui.display_table.param.watch(_save, "selection")
+    tabs = getattr(ui, "_sidebar_tabs", None)
+    if tabs is not None:
+        tabs.param.watch(_save, "active")
 
 
 def serve_session_app(

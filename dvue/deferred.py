@@ -79,19 +79,39 @@ async def populate_when_ready(
     prepare_message=PREPARE_MESSAGE,
     build_message=BUILD_MESSAGE,
     on_ready=None,
+    session=None,
+    user_id=None,
 ):
     """Fill the served shell *page*; report failures in the shell.
 
     ``build_manager()`` runs in a worker thread; ``build_ui(manager)`` and the
     page population run on the calling (document) thread.  Returns the
     ``DataUI`` or ``None`` when loading failed.
+
+    With a :class:`~dvue.session_persistence.SessionManager` as *session*, the
+    state saved for *user_id* (the browser's cookie identity) is restored into
+    the manager and the UI, and further changes are saved as they happen, so a
+    reload -- or a server restart -- brings the same state back.
     """
+    from . import session_persistence as sp
+
     try:
         await asyncio.sleep(0)  # let the shell reach the browser first
         status.object = f"**{prepare_message}**"
         await asyncio.sleep(0)
         started = time.perf_counter()
-        manager = await asyncio.to_thread(build_manager)
+        saved = {}
+
+        def _build():
+            nonlocal saved
+            if session is not None and user_id:
+                saved = session.load_state(user_id) or {}
+            manager = build_manager()
+            if saved:
+                sp.restore(manager, saved)
+            return manager
+
+        manager = await asyncio.to_thread(_build)
         built = time.perf_counter()
 
         status.object = f"**{build_message}**"
@@ -103,6 +123,11 @@ async def populate_when_ready(
             built - started,
             time.perf_counter() - built,
         )
+        if session is not None and user_id:
+            sp.restore_ui(ui, saved)
+            sp.attach_autosave(
+                manager, ui, lambda state: session.save_state(user_id, state)
+            )
         if on_ready is not None:
             on_ready(ui, manager)
         return ui
@@ -121,9 +146,15 @@ def serve_shell_first(
     prepare_message=PREPARE_MESSAGE,
     build_message=BUILD_MESSAGE,
     on_ready=None,
+    session=None,
 ):
-    """App-factory body: serve the shell now and build the app after connect."""
+    """App-factory body: serve the shell now and build the app after connect.
+
+    Pass the app's ``SessionManager`` as *session* to restore the user's saved
+    state on reload (see :func:`populate_when_ready`).
+    """
     page, status = loading_shell(title, prepare_message, logo)
+    user_id = session.current_user_id if session is not None else None
 
     async def _on_load():
         await populate_when_ready(
@@ -134,6 +165,8 @@ def serve_shell_first(
             prepare_message=prepare_message,
             build_message=build_message,
             on_ready=on_ready,
+            session=session,
+            user_id=user_id,
         )
 
     pn.state.onload(_on_load)
