@@ -25,6 +25,68 @@ def test_session_manager_tolerates_unavailable_disk_cache():
     manager.save_state("user", {"selection": [1]})
 
 
+# ── an unopenable session cache must not abort the app ───────────────────────
+
+
+def _failing_cache(monkeypatch, error, fail_times=None):
+    """Make diskcache.Cache raise *error* (always, or *fail_times* times)."""
+    import diskcache
+
+    calls = []
+
+    def fake_cache(path, *args, **kwargs):
+        calls.append(path)
+        if fail_times is None or len(calls) <= fail_times:
+            raise error
+        return BrokenCache()
+
+    monkeypatch.setattr(diskcache, "Cache", fake_cache)
+    monkeypatch.setattr(sp.time, "sleep", lambda seconds: None)
+    return calls
+
+
+def test_unopenable_session_cache_disables_persistence_instead_of_crashing(
+    monkeypatch, tmp_path
+):
+    import sqlite3
+
+    # The exact failure that crashed the Azure container on startup when two
+    # containers overlapped on the shared folder.
+    calls = _failing_cache(monkeypatch, sqlite3.OperationalError("unable to open database file"))
+
+    manager = SessionManager(persist=True, cache_dir=tmp_path)
+
+    assert manager._session_cache is None
+    assert len(calls) == 3  # retried before giving up
+    assert manager.load_state("user") == {}
+    manager.save_state("user", {"selection": [1]})  # still a no-op, not an error
+
+
+def test_transient_session_cache_error_is_retried(monkeypatch, tmp_path):
+    import sqlite3
+
+    calls = _failing_cache(
+        monkeypatch, sqlite3.OperationalError("database is locked"), fail_times=1
+    )
+
+    manager = SessionManager(persist=True, cache_dir=tmp_path)
+
+    assert manager._session_cache is not None
+    assert len(calls) == 2
+
+
+def test_session_cache_directory_errors_are_also_tolerated(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    def no_mkdir(self, *args, **kwargs):
+        raise PermissionError("read-only share")
+
+    monkeypatch.setattr(sp.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(Path, "mkdir", no_mkdir)
+
+    assert SessionManager(persist=True, cache_dir=tmp_path / "x")._session_cache is None
+
+
 # ── bounded registry ─────────────────────────────────────────────────────────
 
 
@@ -205,3 +267,65 @@ def test_health_route_is_a_plain_tornado_handler():
         case.runTest()
     finally:
         case.tearDown()
+
+
+def test_ready_route_reports_warm_up_state():
+    from tornado.testing import AsyncHTTPTestCase
+    from tornado.web import Application
+
+    state = {"ready": False}
+
+    class _Case(AsyncHTTPTestCase):
+        def get_app(self):
+            return Application(
+                sp.health_patterns(
+                    "/health",
+                    ready_path="/ready",
+                    is_ready=lambda: (state["ready"], "ready" if state["ready"] else "restoring cache"),
+                )
+            )
+
+        def runTest(self):
+            # Liveness is independent of readiness: a cold app is alive.
+            assert self.fetch("/health").code == 200
+            cold = self.fetch("/ready")
+            assert cold.code == 503 and b"restoring cache" in cold.body
+            state["ready"] = True
+            warm = self.fetch("/ready")
+            assert warm.code == 200 and warm.body == b"ready"
+            assert self.fetch("/ready", method="HEAD").code == 200
+
+    case = _Case()
+    case.setUp()
+    try:
+        case.runTest()
+    finally:
+        case.tearDown()
+
+
+def test_ready_route_treats_a_failing_check_as_not_ready():
+    from tornado.testing import AsyncHTTPTestCase
+    from tornado.web import Application
+
+    def broken():
+        raise RuntimeError("boom")
+
+    class _Case(AsyncHTTPTestCase):
+        def get_app(self):
+            return Application(sp.health_patterns("/health", "/ready", broken))
+
+        def runTest(self):
+            response = self.fetch("/ready")
+            assert response.code == 503 and b"boom" in response.body
+
+    case = _Case()
+    case.setUp()
+    try:
+        case.runTest()
+    finally:
+        case.tearDown()
+
+
+def test_health_route_alone_has_no_ready_route():
+    paths = [path for path, _ in sp.health_patterns("/health")]
+    assert paths == ["/health"]

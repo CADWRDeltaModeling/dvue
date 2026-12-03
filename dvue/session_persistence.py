@@ -104,12 +104,20 @@ def _make_session_doc_handler(base, cookie_name, probe_tokens):
     return _SessionAwareDocHandler
 
 
-def health_patterns(path: str = "/health") -> list:
-    """Return ``extra_patterns`` for ``pn.serve`` exposing a cheap health route.
+def health_patterns(path: str = "/health", ready_path: "str | None" = None, is_ready=None) -> list:
+    """Return ``extra_patterns`` for ``pn.serve`` exposing cheap health routes.
 
-    The handler is a plain Tornado ``RequestHandler`` that never touches
+    ``path`` is a liveness route: always ``200 ok`` once the server is up.  Point
+    Azure's Health check at it -- a cold app must not be restarted for being cold.
+
+    With *ready_path* and *is_ready* a readiness route is added as well.
+    ``is_ready()`` returns ``(ready, detail)``; the route answers ``200`` when
+    ready and ``503`` with the detail otherwise.  Deploy scripts poll it to know
+    when a restarted app is warm.
+
+    The handlers are plain Tornado ``RequestHandler`` s that never touch
     Panel/Bokeh, so a probe costs nothing and cannot create an application
-    session.  Point Azure's Health check path at it.
+    session.
     """
     from tornado.web import RequestHandler
 
@@ -122,7 +130,29 @@ def health_patterns(path: str = "/health") -> list:
         def head(self):
             self.set_header("Cache-Control", "no-store")
 
-    return [(path, _HealthHandler)]
+    patterns = [(path, _HealthHandler)]
+
+    if ready_path and is_ready is not None:
+
+        class _ReadyHandler(RequestHandler):
+            def _answer(self):
+                try:
+                    ready, detail = is_ready()
+                except Exception as exc:  # a broken check means "not ready"
+                    ready, detail = False, f"readiness check failed: {exc}"
+                self.set_status(200 if ready else 503)
+                self.set_header("Cache-Control", "no-store")
+                self.set_header("Content-Type", "text/plain; charset=utf-8")
+                return detail or ("ready" if ready else "warming")
+
+            def get(self):
+                self.write(self._answer())
+
+            def head(self):
+                self._answer()
+
+        patterns.append((ready_path, _ReadyHandler))
+    return patterns
 
 
 def install_session_handler(
@@ -959,19 +989,48 @@ class SessionManager:
         self._registry_stamps: dict = {}
 
         if persist:
-            _cache_dir = Path(cache_dir) if cache_dir else Path.home() / ".dvue_sessions"
-            _cache_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                import diskcache as _dc
-                self._session_cache = _dc.Cache(str(_cache_dir))
-            except ImportError:
-                logger.warning(
-                    "dvue.session_persistence: diskcache not installed; "
-                    "Layer 2 persistence disabled."
-                )
-                self._session_cache = None
+            self._session_cache = self._open_disk_cache(cache_dir)
         else:
             self._session_cache = None
+
+    @staticmethod
+    def _open_disk_cache(cache_dir, attempts: int = 3, delay: float = 2.0):
+        """Open the Layer 2 diskcache, or return ``None`` if it cannot be opened.
+
+        The cache directory can live on a network share (Azure Files) that
+        several containers touch while they overlap during a restart, which
+        makes SQLite fail with ``unable to open database file``.  That must
+        degrade to "no persistence", never abort the whole app at import time,
+        so transient errors are retried and anything else is logged.
+        """
+        try:
+            import diskcache as _dc
+        except ImportError:
+            logger.warning(
+                "dvue.session_persistence: diskcache not installed; "
+                "Layer 2 persistence disabled."
+            )
+            return None
+
+        path = Path(cache_dir) if cache_dir else Path.home() / ".dvue_sessions"
+        last_error = None
+        for attempt in range(1, attempts + 1):
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+                return _dc.Cache(str(path))
+            except Exception as exc:  # sqlite3.OperationalError, OSError, ...
+                last_error = exc
+                logger.warning(
+                    "dvue.session_persistence: could not open session cache %s "
+                    "(attempt %d/%d): %s", path, attempt, attempts, exc,
+                )
+                if attempt < attempts:
+                    time.sleep(delay)
+        logger.warning(
+            "dvue.session_persistence: Layer 2 persistence disabled for this "
+            "process (%s); saved UI state will not be restored.", last_error,
+        )
+        return None
 
     # ── Cookie helpers ────────────────────────────────────────────────────────
 
