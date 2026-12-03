@@ -2434,7 +2434,7 @@ class DataUI(param.Parameterized):
         self.progress_bar = pn.indicators.Progress(
             name="Progress",
             value=0,
-            min_width=400,
+            min_width=250,
             sizing_mode="stretch_width",
             margin=(10, 5, 0, 5),
             bar_color="primary",
@@ -2679,10 +2679,15 @@ class DataUI(param.Parameterized):
         }
 
     # Layout options of the page built by ``create_view``/``populate_page``.
+    # The drawer is 400 px wide but never wider than the screen, so on a phone
+    # its right edge (and the sidebar map's toolbar) is not clipped.  The
+    # temporary drawer is rendered through a portal, which ``Page.sx`` cannot
+    # reach, hence a stylesheet.
     _PAGE_OPTIONS = {
         "sidebar_width": 400,
         "sidebar_open": False,
         "sidebar_variant": "auto",
+        "stylesheets": [".MuiDrawer-paper { max-width: 100vw !important; }"],
     }
 
     def create_view(self, title="Data User Interface"):

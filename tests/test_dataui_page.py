@@ -91,6 +91,7 @@ class TestCreateView:
         assert page.sidebar_variant == "auto"
         assert page.sidebar_open is False
         assert page.sidebar_width == 400
+        assert any("max-width: 100vw" in str(sheet) for sheet in page.stylesheets)
         assert ui._sidebar_tabs.active == 3
 
     def test_disclaimer_button_only_when_manager_provides_text(self):
@@ -125,6 +126,18 @@ class TestCreateView:
         assert isinstance(page, pmui.Page)
         assert page.sidebar_open is False
         assert any(isinstance(m, pmui.Dialog) for m in page.main)
+
+    def test_sidebar_content_has_no_desktop_sized_minimum_width(self):
+        """A sidebar child with min_width >= 375 clips the sidebar map toolbar
+        in a phone-width drawer (the drawer itself is capped at the viewport)."""
+        ui = dataui.DataUI(
+            _Manager(with_map=True),
+            initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
+        )
+        page = ui.create_view()
+
+        assert ui.progress_bar.min_width < 375
+        assert any("max-width: 100vw" in str(sheet) for sheet in page.stylesheets)
 
     def test_empty_state_contains_guided_steps(self):
         message = _Manager().get_no_selection_message()
