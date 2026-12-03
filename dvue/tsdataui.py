@@ -34,6 +34,14 @@ try:
 except ImportError:
     _VTOOLS_AVAILABLE = False
 
+# Shown at the top of the Filter / Smooth card.  The transform pipeline runs the
+# tidal filter first (it needs the raw sub-daily data), then Resample, then
+# Rolling, even though Resample is a separate card below this one.
+_SMOOTH_ORDER_NOTE = (
+    "Order of operations: <b>Tidal filter</b> runs first, then "
+    "<b>Resample</b>, then <b>Rolling</b>."
+)
+
 
 def unique_preserve_order(seq):
     seen = set()
@@ -779,6 +787,13 @@ class TimeSeriesDataUIManager(DataUIManager):
                 sizing_mode="stretch_width", margin=(0, 0, 0, 0),
             )
 
+        smooth_order_note = pn.pane.HTML(
+            f"<div style='font-size:11px;color:#555;margin:2px 0 4px 0'>"
+            f"{_SMOOTH_ORDER_NOTE}</div>",
+            sizing_mode="stretch_width",
+            margin=(0, 0, 0, 0),
+        )
+
         # ── Yellow warning: both smooth ops active ───────────────────────────
         smooth_warning = pn.pane.HTML(
             "<div style='background:#fff3cd;border:1px solid #ffc107;border-radius:4px;"
@@ -887,6 +902,7 @@ class TimeSeriesDataUIManager(DataUIManager):
             ),
             # ── ③ Smooth ————————————————————————————————————————
             pn.Card(
+                smooth_order_note,
                 pn.Row(tidal_w, tidal_tip, tidal_period_w, align="start"),
                 pn.Row(
                     rolling_window_w,

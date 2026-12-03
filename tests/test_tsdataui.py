@@ -655,6 +655,13 @@ class TestTransformToCatalogActionExpressionBuilder:
         assert len(transform_controls) >= 18
         assert all(widget.name.strip() for widget in transform_controls)
         assert len(tooltips) >= 3
+        smooth_card = next(card for card in cards if card.title == "Filter / Smooth")
+        notes = [
+            obj.object for obj in smooth_card.select(pn.pane.HTML)
+            if "Order of operations" in str(obj.object)
+        ]
+        assert len(notes) == 1
+        assert notes[0].index("Tidal filter") < notes[0].index("Resample") < notes[0].index("Rolling")
         time_tooltips = [
             obj
             for obj in widget_tabs["Time"].select(pn.widgets.TooltipIcon)
