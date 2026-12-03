@@ -97,6 +97,22 @@ def test_plot_actions_are_recorded_and_replayed_in_order(built):
     assert len(fresh._display_history) == 2  # keeps being saved after the reload
 
 
+def test_map_filter_round_trips_by_row_name_not_index_label(built):
+    base = built._dfcat
+    built._map_filter_station_ids = set(base.index[base["name"] == "ref_1"])
+    built._refresh_table_with_map_filter()
+    saved = sp.snapshot(built._dataui_manager, built)
+    assert saved["map_filter_keys"] == ["ref_1"]
+
+    fresh = dataui.DataUI(_Manager(with_map=False))
+    fresh.create_view()
+    sp.restore_ui_before_render(fresh, saved)
+
+    assert fresh._map_filter_station_ids is not None
+    assert len(fresh.display_table.value) == 1
+    assert fresh._dfcat["name"].tolist() == ["ref_1"]
+
+
 def test_history_is_capped(built):
     built.display_table.selection = [0]
     for _ in range(built._MAX_DISPLAY_HISTORY + 3):
@@ -116,6 +132,28 @@ def test_autosave_fires_on_selection_option_and_plot_changes(built):
     assert len(saves) >= 4
     assert saves[-1]["mgr_params"]["scale_factor"] == 3.0
     assert saves[-1]["display_history"][0]["keys"] == ["ref_1"]
+
+
+def test_selection_is_restored_before_the_view_is_attached(built_page):
+    """Changing widgets the browser is already building raises client errors."""
+    ui, page, shell_main = built_page
+    seen = {}
+
+    def before_attach():
+        seen["main_is_still_the_shell"] = list(page.main) == shell_main
+        seen["table_exists"] = getattr(ui, "display_table", None) is not None
+
+    ui._before_attach = before_attach
+    ui.populate_page(page)
+    assert seen == {"main_is_still_the_shell": True, "table_exists": True}
+
+
+@pytest.fixture
+def built_page():
+    from dvue import deferred
+
+    page, _status = deferred.loading_shell("t")
+    return dataui.DataUI(_Manager(with_map=False)), page, list(page.main)
 
 
 def test_deferred_load_restores_and_saves_per_user(monkeypatch):

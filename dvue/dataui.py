@@ -2776,6 +2776,9 @@ class DataUI(param.Parameterized):
         between templates or documents.
         """
         parts = self.create_view_parts()
+        before_attach = getattr(self, "_before_attach", None)
+        if before_attach is not None:
+            before_attach()  # e.g. restore saved state before the client renders
         with pn.io.hold():
             page.param.update(**self._PAGE_OPTIONS, **parts)
         self._template = page

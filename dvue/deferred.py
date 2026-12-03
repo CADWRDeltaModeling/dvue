@@ -117,6 +117,8 @@ async def populate_when_ready(
         status.object = f"**{build_message}**"
         await asyncio.sleep(0)
         ui = build_ui(manager)
+        if session is not None and user_id:
+            ui._before_attach = lambda: sp.restore_ui_before_render(ui, saved)
         ui.populate_page(page)
         logger.info(
             "Deferred load: manager %.2fs (worker thread), UI models %.2fs",
@@ -124,7 +126,7 @@ async def populate_when_ready(
             time.perf_counter() - built,
         )
         if session is not None and user_id:
-            sp.restore_ui(ui, saved)
+            sp.restore_ui_after_render(ui, saved)
             sp.attach_autosave(
                 manager, ui, lambda state: session.save_state(user_id, state)
             )

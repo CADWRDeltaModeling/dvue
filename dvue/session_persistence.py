@@ -305,15 +305,19 @@ def snapshot(mgr, ui) -> dict:
     dict
         ``time_range`` and ``selection`` (row positions, kept for older
         entries) plus ``mgr_params`` / ``ui_params`` (transform and display
-        options), ``selection_keys`` (row names), ``map_filter_ids``,
+        options), ``selection_keys`` (row names), ``map_filter_keys``,
         ``sidebar_tab`` and ``display_history`` (plots opened from the action
         bar).
     """
     tr = getattr(mgr, "time_range", None)
     tbl = getattr(ui, "display_table", None)
     tabs = getattr(ui, "_sidebar_tabs", None)
-    map_ids = getattr(ui, "_map_filter_station_ids", None)
-    map_ids = _plain(sorted(map_ids, key=str)) if map_ids is not None else None
+    map_keys = None
+    if getattr(ui, "_map_filter_station_ids", None) is not None and hasattr(ui, "_dfcat"):
+        # Row names, not station ids/index labels: those can shift when the catalog changes.
+        if "name" in ui._dfcat.columns:
+            map_keys = _plain(ui._dfcat["name"].tolist())
+        map_keys = None if map_keys is _SKIP else map_keys
     return {
         "time_range": (
             [pd.Timestamp(tr[0]).isoformat(), pd.Timestamp(tr[1]).isoformat()]
@@ -324,7 +328,7 @@ def snapshot(mgr, ui) -> dict:
         "selection_keys": _plain(ui.selected_row_keys()) if hasattr(ui, "selected_row_keys") else [],
         "mgr_params": _param_values(mgr, manager_persist_params(mgr)),
         "ui_params": _param_values(ui, getattr(ui, "_PERSIST_PARAMS", ())),
-        "map_filter_ids": None if map_ids is _SKIP else map_ids,
+        "map_filter_keys": map_keys,
         "sidebar_tab": getattr(tabs, "active", None),
         "display_history": [
             {"action": h["action"], "keys": _plain(h["keys"])}
@@ -361,23 +365,44 @@ def restore(mgr, saved: dict) -> None:
 
 
 def restore_ui(ui, saved: dict) -> None:
-    """Bring a freshly built ``DataUI`` back to the state in *saved*.
+    """Bring a ``DataUI`` that is already on its page back to the state in *saved*.
 
-    Restores the view options, the map filter, the table selection, the active
-    sidebar tab and re-opens the plots that were showing.  Plots load in the
-    background, one after another, so they reappear in their original order.
+    Equivalent to :func:`restore_ui_before_render` followed by
+    :func:`restore_ui_after_render`.  Prefer the two-step form with
+    ``DataUI.populate_page`` (see :mod:`dvue.deferred`) so the options and
+    selection are in place before the browser first renders the widgets.
+    """
+    restore_ui_before_render(ui, saved)
+    restore_ui_after_render(ui, saved)
+
+
+def restore_ui_before_render(ui, saved: dict) -> None:
+    """Restore the view options, map filter, table selection and sidebar tab.
+
+    Call while the view's components exist but are not yet attached to the
+    page: changing a selection of widgets the browser is already building makes
+    the client raise errors, whereas initial values are simply rendered.
     """
     if not saved:
         return
     _apply_params(ui, saved.get("ui_params"))
-    ids = saved.get("map_filter_ids")
-    if ids and getattr(ui, "map_filters_table", False):
+    filter_keys = saved.get("map_filter_keys")
+    if filter_keys and getattr(ui, "map_filters_table", False) and "name" in ui._dfcat.columns:
         try:
-            ui._map_filter_station_ids = set(ids)
-            ui._refresh_table_with_map_filter()
+            base = ui._dfcat
+            rows = base[base["name"].isin(set(filter_keys))]
+            idcol = getattr(ui, "_station_id_column", None)
+            if len(rows):
+                ids = rows[idcol] if idcol and idcol in rows.columns else rows.index
+                ui._map_filter_station_ids = set(ids.tolist())
+                ui._refresh_table_with_map_filter()
         except Exception:
             logger.debug("dvue.session_persistence: could not restore map filter", exc_info=True)
     keys = saved.get("selection_keys")
+    if keys:
+        positions = ui.positions_for_row_keys(keys)
+        if positions:
+            ui.display_table.selection = positions
     tabs = getattr(ui, "_sidebar_tabs", None)
     tab = saved.get("sidebar_tab")
     if tabs is not None and isinstance(tab, int) and 0 <= tab < len(tabs):
@@ -385,24 +410,22 @@ def restore_ui(ui, saved: dict) -> None:
     history = saved.get("display_history") or []
     if history and getattr(ui, "_replayable_actions", None):
         ui._display_history = [dict(h) for h in history]
-    else:
-        history = []
 
-    async def _restore_selection_and_plots():
-        # Setting the selection while the browser is still building the table
-        # raises client-side errors, so let the first render finish.
+
+def restore_ui_after_render(ui, saved: dict) -> None:
+    """Re-open the plots that were showing, one after another, in order."""
+    history = (saved or {}).get("display_history") or []
+    if not history or not getattr(ui, "_replayable_actions", None):
+        return
+    keys = saved.get("selection_keys") or []
+
+    async def _replay():
         import asyncio
 
-        await asyncio.sleep(_CLIENT_RENDER_DELAY)
-        if history:
-            await _replay_display(ui, history, keys or [])
-        elif keys:
-            positions = ui.positions_for_row_keys(keys)
-            if positions:
-                ui.display_table.selection = positions
+        await asyncio.sleep(_CLIENT_RENDER_DELAY)  # let the first render finish
+        await _replay_display(ui, history, keys)
 
-    if keys or history:
-        _run_async(_restore_selection_and_plots)
+    _run_async(_replay)
 
 
 def _run_async(coroutine_function) -> None:
@@ -411,6 +434,11 @@ def _run_async(coroutine_function) -> None:
 
 
 _CLIENT_RENDER_DELAY = 1.5  # seconds
+
+
+def _select(ui, positions) -> None:
+    if sorted(ui.display_table.selection or []) != sorted(positions):
+        ui.display_table.selection = positions
 
 
 async def _replay_display(ui, history, final_keys, timeout=120.0):
@@ -422,15 +450,14 @@ async def _replay_display(ui, history, final_keys, timeout=120.0):
         positions = ui.positions_for_row_keys(entry["keys"])
         if callback is None or not positions:
             continue
-        ui.display_table.selection = positions
+        _select(ui, positions)
         callback(None, ui)
         waited = 0.0
         await asyncio.sleep(0.3)
         while ui._display_panel.loading and waited < timeout:
             await asyncio.sleep(0.3)
             waited += 0.3
-    ui.display_table.selection = ui.positions_for_row_keys(final_keys)
-
+    _select(ui, ui.positions_for_row_keys(final_keys))
 
 def attach_autosave(mgr, ui, save) -> None:
     """Call ``save(snapshot(mgr, ui))`` whenever the persisted state changes."""
