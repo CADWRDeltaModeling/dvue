@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import time
 from uuid import uuid4
 
 import pandas as pd
@@ -51,8 +52,83 @@ logger = logging.getLogger(__name__)
 
 _handler_installed = False  # guard against double-patching
 
+# Substrings (matched case-insensitively against the User-Agent) used by Azure
+# App Service for its own requests: Always On pings ("AlwaysOn"), Health check
+# pings ("HealthCheck/1.0") and the container warm-up probe
+# ("ReadyForRequest/1.0 (HealthCheck)").  Azure does not document these, so the
+# list is overridable via ``install_session_handler(probe_user_agents=...)``;
+# the dedicated :func:`health_patterns` route is the supported way to be probed.
+DEFAULT_PROBE_USER_AGENTS = ("alwayson", "healthcheck", "readyforrequest")
 
-def install_session_handler(cookie_name: str = "dvue_user_id") -> None:
+
+def is_platform_probe(request, tokens=DEFAULT_PROBE_USER_AGENTS) -> bool:
+    """Return True when *request* looks like a platform ping, not a real user."""
+    user_agent = (request.headers.get("User-Agent") or "").lower()
+    return bool(user_agent) and any(token in user_agent for token in tokens)
+
+
+def _make_session_doc_handler(base, cookie_name, probe_tokens):
+    """Build the cookie-aware document handler on top of Panel's *base*."""
+
+    class _SessionAwareDocHandler(base):
+        _COOKIE_NAME = cookie_name
+
+        async def get(self, *args, **kwargs):
+            # Platform pings must not construct (and Bokeh must not retain) a
+            # full application session; answer them without touching the app.
+            if is_platform_probe(self.request, probe_tokens):
+                self.set_status(200)
+                self.set_header("Cache-Control", "no-store")
+                self.finish("ok")
+                return
+            user_id = self.get_cookie(self._COOKIE_NAME)
+            if not user_id:
+                user_id = uuid4().hex
+                self.set_cookie(
+                    self._COOKIE_NAME, user_id, expires_days=365, path="/"
+                )
+                # Inject into Tornado SimpleCookie so pn.state.cookies
+                # sees the value on the very first visit, before the
+                # browser has echoed the cookie back.
+                self.request.cookies[self._COOKIE_NAME] = user_id
+                # Cookie-less requests that are not recognised probes each
+                # build a full session; log the agent so unknown platform
+                # pings can be added to ``probe_user_agents``.
+                logger.info(
+                    "cookie-less request to %s from User-Agent %r",
+                    self.request.path,
+                    self.request.headers.get("User-Agent"),
+                )
+            await super().get(*args, **kwargs)
+
+    return _SessionAwareDocHandler
+
+
+def health_patterns(path: str = "/health") -> list:
+    """Return ``extra_patterns`` for ``pn.serve`` exposing a cheap health route.
+
+    The handler is a plain Tornado ``RequestHandler`` that never touches
+    Panel/Bokeh, so a probe costs nothing and cannot create an application
+    session.  Point Azure's Health check path at it.
+    """
+    from tornado.web import RequestHandler
+
+    class _HealthHandler(RequestHandler):
+        def get(self):
+            self.set_header("Cache-Control", "no-store")
+            self.set_header("Content-Type", "text/plain; charset=utf-8")
+            self.write("ok")
+
+        def head(self):
+            self.set_header("Cache-Control", "no-store")
+
+    return [(path, _HealthHandler)]
+
+
+def install_session_handler(
+    cookie_name: str = "dvue_user_id",
+    probe_user_agents=DEFAULT_PROBE_USER_AGENTS,
+) -> None:
     """Patch Bokeh's first per-app URL handler to set a persistent user-ID cookie.
 
     Overrides Bokeh's ``DocHandler`` so that:
@@ -64,6 +140,9 @@ def install_session_handler(cookie_name: str = "dvue_user_id") -> None:
       the browser has sent it back.
     * On subsequent visits: the browser sends the cookie in the request and
       it is read normally.
+    * Requests from the hosting platform's own pings (Azure Always On /
+      Health check, recognised by ``probe_user_agents``) get a tiny ``200 ok``
+      and never build an application session.
 
     Must be called **before** ``pn.serve()`` / ``BokehServer.__init__()``.
     Idempotent: safe to call multiple times.
@@ -74,6 +153,9 @@ def install_session_handler(cookie_name: str = "dvue_user_id") -> None:
         Cookie key to use.  Default ``"dvue_user_id"``.  Apps may use their
         own name (e.g. ``"myapp_user_id"``) to avoid collisions on shared
         origins.
+    probe_user_agents:
+        Lower-case User-Agent substrings identifying platform pings that are
+        answered without building the app.
     """
     global _handler_installed
     if _handler_installed:
@@ -82,21 +164,9 @@ def install_session_handler(cookie_name: str = "dvue_user_id") -> None:
         from bokeh.server.urls import per_app_patterns
         from panel.io.server import DocHandler
 
-        class _SessionAwareDocHandler(DocHandler):
-            _COOKIE_NAME = cookie_name
-
-            async def get(self, *args, **kwargs):
-                user_id = self.get_cookie(self._COOKIE_NAME)
-                if not user_id:
-                    user_id = uuid4().hex
-                    self.set_cookie(
-                        self._COOKIE_NAME, user_id, expires_days=365, path="/"
-                    )
-                    # Inject into Tornado SimpleCookie so pn.state.cookies
-                    # sees the value on the very first visit, before the
-                    # browser has echoed the cookie back.
-                    self.request.cookies[self._COOKIE_NAME] = user_id
-                await super().get(*args, **kwargs)
+        _SessionAwareDocHandler = _make_session_doc_handler(
+            DocHandler, cookie_name, tuple(probe_user_agents)
+        )
 
         # Locate DocHandler by class rather than by fixed index.
         # Older Bokeh/Panel placed DocHandler at index 0; newer Panel
@@ -832,6 +902,21 @@ class SessionManager:
     persist : bool
         Enable Layer 2 disk persistence (survive server restarts).
         Default ``False``.
+    max_entries : int or None
+        Upper bound on in-memory registry entries (least recently used is
+        evicted first).  Default 64; ``None`` disables the cap.
+    registry_ttl : float or None
+        Seconds an unused registry entry is kept.  Default 6 hours; ``None``
+        disables expiry.
+
+    Notes
+    -----
+    Every cookie-less request is given a fresh user id, so platform pings and
+    crawlers look like new users.  Do not store a full dashboard in the
+    registry for each of them without the bounds above.  Apps that rebuild
+    their page on every request (Panel >= 1.11 cannot safely re-serve a page
+    built for another Document) should not use the registry at all and rely on
+    Layer 2 (:meth:`save_state` / :meth:`load_state`) for continuity.
 
     Examples
     --------
@@ -863,10 +948,15 @@ class SessionManager:
         cache_dir: "str | Path | None" = None,
         ttl: int = 30 * 24 * 3600,
         persist: bool = False,
+        max_entries: "int | None" = 64,
+        registry_ttl: "float | None" = 6 * 3600,
     ) -> None:
         self.cookie_name = cookie_name
         self._ttl = ttl
+        self.max_entries = max_entries
+        self.registry_ttl = registry_ttl
         self._registry: dict = {}
+        self._registry_stamps: dict = {}
 
         if persist:
             _cache_dir = Path(cache_dir) if cache_dir else Path.home() / ".dvue_sessions"
@@ -897,17 +987,72 @@ class SessionManager:
     # ── Registry ──────────────────────────────────────────────────────────────
 
     def get_entry(self, reg_key: str) -> "dict | None":
-        """Return the registry entry for *reg_key*, or ``None``."""
-        return self._registry.get(reg_key) if reg_key else None
+        """Return the registry entry for *reg_key*, or ``None``.
 
-    def set_entry(self, reg_key: str, entry: dict) -> None:
-        """Store *entry* in the registry under *reg_key*."""
-        if reg_key:
-            self._registry[reg_key] = entry
+        Entries older than ``registry_ttl`` are dropped; a hit refreshes the
+        entry's recency so active users are the last to be evicted.
+        """
+        if not reg_key:
+            return None
+        self._prune_registry()
+        entry = self._registry.get(reg_key)
+        if entry is not None:
+            self._registry[reg_key] = self._registry.pop(reg_key)  # most recent
+            self._registry_stamps[reg_key] = time.monotonic()
+        return entry
 
-    def evict(self, reg_key: str) -> None:
-        """Remove *reg_key* from the registry (no-op if absent)."""
+    def set_entry(
+        self, reg_key: str, entry: dict, evict_on_destroy: bool = True
+    ) -> None:
+        """Store *entry* in the registry under *reg_key*.
+
+        The registry is bounded: entries expire after ``registry_ttl`` seconds
+        and the least recently used one is dropped beyond ``max_entries``.
+        With *evict_on_destroy* (default) the entry is also removed when the
+        Bokeh session that stored it is destroyed — a page tied to a destroyed
+        Document cannot be reused anyway.
+        """
+        if not reg_key:
+            return
         self._registry.pop(reg_key, None)
+        self._registry[reg_key] = entry
+        self._registry_stamps[reg_key] = time.monotonic()
+        self._prune_registry()
+        if evict_on_destroy:
+            try:
+                pn.state.on_session_destroyed(
+                    lambda session_context: self.evict(reg_key, entry)
+                )
+            except Exception:  # no active session (e.g. called outside serving)
+                logger.debug("could not register session-destroyed eviction", exc_info=True)
+
+    def evict(self, reg_key: str, entry: "dict | None" = None) -> None:
+        """Remove *reg_key* from the registry (no-op if absent).
+
+        When *entry* is given the key is only removed if it still holds that
+        very entry, so a destroyed old session cannot evict the page a reload
+        has since stored under the same key.
+        """
+        if entry is not None and self._registry.get(reg_key) is not entry:
+            return
+        self._registry.pop(reg_key, None)
+        self._registry_stamps.pop(reg_key, None)
+
+    @property
+    def registry_size(self) -> int:
+        """Number of live registry entries."""
+        return len(self._registry)
+
+    def _prune_registry(self) -> None:
+        now = time.monotonic()
+        if self.registry_ttl is not None:
+            for key in [
+                k for k, t in self._registry_stamps.items()
+                if now - t > self.registry_ttl
+            ]:
+                self.evict(key)
+        while self.max_entries is not None and len(self._registry) > self.max_entries:
+            self.evict(next(iter(self._registry)))  # dicts keep insertion order
 
     # ── Diskcache ─────────────────────────────────────────────────────────────
 

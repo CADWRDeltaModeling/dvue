@@ -1,3 +1,11 @@
+import asyncio
+from types import SimpleNamespace
+from uuid import uuid4
+
+import panel as pn
+import pytest
+
+from dvue import session_persistence as sp
 from dvue.session_persistence import SessionManager
 
 
@@ -15,3 +23,185 @@ def test_session_manager_tolerates_unavailable_disk_cache():
 
     assert manager.load_state("user") == {}
     manager.save_state("user", {"selection": [1]})
+
+
+# ── bounded registry ─────────────────────────────────────────────────────────
+
+
+def test_registry_is_capped_for_many_cookieless_users():
+    manager = SessionManager(max_entries=8, registry_ttl=None)
+
+    # Every cookie-less request is a "new user" with its own uuid.
+    for _ in range(500):
+        manager.set_entry(
+            manager.make_reg_key(uuid4().hex, "newui"), {"ui": object()},
+            evict_on_destroy=False,
+        )
+
+    assert manager.registry_size == 8
+
+
+def test_registry_evicts_least_recently_used_first():
+    manager = SessionManager(max_entries=2, registry_ttl=None)
+    manager.set_entry("a", {"n": 1}, evict_on_destroy=False)
+    manager.set_entry("b", {"n": 2}, evict_on_destroy=False)
+    manager.get_entry("a")  # "a" is now the most recent
+    manager.set_entry("c", {"n": 3}, evict_on_destroy=False)
+
+    assert manager.get_entry("b") is None
+    assert manager.get_entry("a") == {"n": 1}
+    assert manager.get_entry("c") == {"n": 3}
+
+
+def test_registry_entries_expire(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: clock[0])
+    manager = SessionManager(registry_ttl=60)
+    manager.set_entry("user:newui", {"ui": 1}, evict_on_destroy=False)
+
+    clock[0] += 30
+    assert manager.get_entry("user:newui") == {"ui": 1}  # a hit refreshes it
+    clock[0] += 61
+    assert manager.get_entry("user:newui") is None
+    assert manager.registry_size == 0
+
+
+def test_evict_only_removes_the_entry_a_session_owns():
+    manager = SessionManager()
+    old, new = {"ui": "old"}, {"ui": "new"}
+    manager.set_entry("user:newui", old, evict_on_destroy=False)
+    manager.set_entry("user:newui", new, evict_on_destroy=False)
+
+    manager.evict("user:newui", old)  # the old session is destroyed late
+
+    assert manager.get_entry("user:newui") is new
+    manager.evict("user:newui", new)
+    assert manager.get_entry("user:newui") is None
+
+
+def test_set_entry_evicts_when_the_session_is_destroyed(monkeypatch):
+    callbacks = []
+    monkeypatch.setattr(pn.state, "on_session_destroyed", callbacks.append)
+    manager = SessionManager()
+    entry = {"ui": 1}
+    manager.set_entry("user:newui", entry)
+
+    assert manager.get_entry("user:newui") is entry
+    callbacks[0](SimpleNamespace())  # Bokeh destroys the session
+    assert manager.registry_size == 0
+
+
+def test_set_entry_outside_a_session_still_stores(monkeypatch):
+    def no_session(callback):
+        raise RuntimeError("no curdoc")
+
+    monkeypatch.setattr(pn.state, "on_session_destroyed", no_session)
+    manager = SessionManager()
+    manager.set_entry("user:newui", {"ui": 1})
+
+    assert manager.registry_size == 1
+
+
+# ── platform probes ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "agent",
+    ["AlwaysOn", "HealthCheck/1.0", "ReadyForRequest/1.0 (HealthCheck)", "healthcheck"],
+)
+def test_platform_probe_user_agents_are_recognised(agent):
+    assert sp.is_platform_probe(SimpleNamespace(headers={"User-Agent": agent}))
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [None, "", "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/120 Safari/537.36"],
+)
+def test_browsers_and_missing_agents_are_not_probes(agent):
+    headers = {} if agent is None else {"User-Agent": agent}
+    assert not sp.is_platform_probe(SimpleNamespace(headers=headers))
+
+
+class _FakeDocHandlerBase:
+    """Stands in for Panel's DocHandler: records whether the app was served."""
+
+    def __init__(self, user_agent, cookie=None):
+        self.request = SimpleNamespace(
+            headers={"User-Agent": user_agent}, cookies={}, path="/"
+        )
+        self._cookie = cookie
+        self.status = None
+        self.body = None
+        self.set_cookies = []
+        self.served = 0
+
+    def get_cookie(self, name):
+        return self._cookie
+
+    def set_cookie(self, name, value, **kwargs):
+        self.set_cookies.append(name)
+
+    def set_status(self, status):
+        self.status = status
+
+    def set_header(self, *args):
+        pass
+
+    def finish(self, body=None):
+        self.body = body
+
+    async def get(self, *args, **kwargs):
+        self.served += 1
+
+
+def _run(user_agent, cookie=None):
+    cls = sp._make_session_doc_handler(
+        _FakeDocHandlerBase, "dvue_user_id", sp.DEFAULT_PROBE_USER_AGENTS
+    )
+    handler = cls(user_agent, cookie)
+    asyncio.run(handler.get())
+    return handler
+
+
+def test_probe_request_is_answered_without_serving_the_app():
+    handler = _run("AlwaysOn")
+
+    assert handler.served == 0
+    assert handler.status == 200 and handler.body == "ok"
+    assert handler.set_cookies == []  # no user id is minted for a ping
+
+
+def test_browser_request_gets_a_cookie_and_serves_the_app():
+    handler = _run("Mozilla/5.0 Chrome/120")
+
+    assert handler.served == 1
+    assert handler.set_cookies == ["dvue_user_id"]
+    assert handler.request.cookies["dvue_user_id"]
+
+
+def test_returning_browser_keeps_its_cookie():
+    handler = _run("Mozilla/5.0 Chrome/120", cookie="abc")
+
+    assert handler.served == 1
+    assert handler.set_cookies == []
+
+
+def test_health_route_is_a_plain_tornado_handler():
+    from tornado.testing import AsyncHTTPTestCase
+    from tornado.web import Application
+
+    class _Case(AsyncHTTPTestCase):
+        def get_app(self):
+            return Application(sp.health_patterns("/health"))
+
+        def runTest(self):
+            response = self.fetch("/health")
+            assert response.code == 200 and response.body == b"ok"
+            assert self.fetch("/health", method="HEAD").code == 200
+
+    case = _Case()
+    case.setUp()
+    try:
+        case.runTest()
+    finally:
+        case.tearDown()
