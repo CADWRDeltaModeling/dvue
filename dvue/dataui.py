@@ -2423,8 +2423,11 @@ class DataUI(param.Parameterized):
             if self._nav_radio.value != cap:
                 self._nav_radio.value = cap
 
-    def create_view(self, title="Data User Interface"):
-        self._modal = None  # fresh dialog per view
+    def create_view_parts(self):
+        """Build the sidebar, main area and header without wrapping them in a Page.
+
+        Returns ``{"sidebar": [...], "main": [...], "header": [...]}``.
+        """
         main_panel = self.create_data_table(self._dfcat)
 
         # Create progress bar
@@ -2669,16 +2672,43 @@ class DataUI(param.Parameterized):
             header.append(self.create_disclaimer_button(None, disclaimer_text))
         header.append(self.create_about_button())
 
-        template = pmui.Page(
-            title=title,
-            sidebar=[sidebar_view],
-            sidebar_width=400,
-            sidebar_open=False,
-            sidebar_variant="auto",
-            main=[self._main_view, self._get_modal()],
-            header=header,
-        )
+        return {
+            "sidebar": [sidebar_view],
+            "main": [self._main_view, self._get_modal()],
+            "header": header,
+        }
+
+    # Layout options of the page built by ``create_view``/``populate_page``.
+    _PAGE_OPTIONS = {
+        "sidebar_width": 400,
+        "sidebar_open": False,
+        "sidebar_variant": "auto",
+    }
+
+    def create_view(self, title="Data User Interface"):
+        """Build the full view and wrap it in a new :class:`pmui.Page`."""
+        parts = self.create_view_parts()
+        template = pmui.Page(title=title, **self._PAGE_OPTIONS, **parts)
         self._template = template
+        self._start_view_sync()
+        return template
+
+    def populate_page(self, page):
+        """Build the view and install it in an *already created* ``page``.
+
+        For apps that serve a lightweight shell first and build the heavy
+        content after the client connects.  The components are created fresh
+        here and never belong to another Page, so no Bokeh model is moved
+        between templates or documents.
+        """
+        parts = self.create_view_parts()
+        with pn.io.hold():
+            page.param.update(**self._PAGE_OPTIONS, **parts)
+        self._template = page
+        self._start_view_sync()
+        return page
+
+    def _start_view_sync(self):
         # finally sync location views
         self.setup_location_sync()
         # Sync all params (manager transforms + DataUI view) with URL query string
@@ -2690,8 +2720,6 @@ class DataUI(param.Parameterized):
             _deferred_url_sync()
         else:
             pn.state.onload(_deferred_url_sync)
-
-        return template
 
     def create_mobile_view(self, title="Data User Interface"):
         """Create a mobile-optimized view with stacked vertical layout.
