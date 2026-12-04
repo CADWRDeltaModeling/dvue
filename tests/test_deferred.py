@@ -111,3 +111,62 @@ def test_shell_uses_the_dataui_page_options():
     assert page.sidebar_width == DataUI._PAGE_OPTIONS["sidebar_width"]
     assert page.sidebar_open is False
     assert any("max-width: 100vw" in str(s) for s in page.stylesheets)
+
+def test_before_build_hook_runs_first_and_can_report_progress(served):
+    order = []
+
+    async def hold(status):
+        status.object = "**waiting for the cache**"
+        order.append(("hook", status.object, list(served.manager_threads)))
+
+    page, status = deferred.loading_shell("App")
+    asyncio.run(
+        deferred.populate_when_ready(
+            page, status, served.build_manager, served.build_ui, before_build=hold
+        )
+    )
+
+    assert order == [("hook", "**waiting for the cache**", [])]  # nothing built yet
+    assert len(served.uis) == 1
+
+
+def test_serve_shell_first_builds_ui_class_with_kwargs(served):
+    seen = []
+
+    class MyUI(_FakeUI):
+        def __init__(self, manager, **kwargs):
+            super().__init__(manager)
+            seen.append(kwargs)
+
+    deferred.serve_shell_first(
+        "App", served.build_manager, ui_class=MyUI, ui_kwargs={"crs": "EPSG:26910", "extent": (1, 2)}
+    )
+    served.run_onload()
+
+    assert seen == [{"crs": "EPSG:26910", "extent": (1, 2)}]
+
+
+def test_custom_error_message_and_logger(served):
+    import logging
+
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    log = logging.getLogger("test_deferred_custom")
+    log.addHandler(Capture())
+
+    def boom():
+        raise RuntimeError("nope")
+
+    page, status = deferred.loading_shell("App")
+    asyncio.run(
+        deferred.populate_when_ready(
+            page, status, boom, served.build_ui, error_message="The app X could not be loaded.", log=log
+        )
+    )
+
+    assert status.object == "**The app X could not be loaded.**"
+    assert any("Loading the application failed" in r for r in records)

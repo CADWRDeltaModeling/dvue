@@ -78,9 +78,12 @@ async def populate_when_ready(
     *,
     prepare_message=PREPARE_MESSAGE,
     build_message=BUILD_MESSAGE,
+    error_message=ERROR_MESSAGE,
+    before_build=None,
     on_ready=None,
     session=None,
     user_id=None,
+    log=None,
 ):
     """Fill the served shell *page*; report failures in the shell.
 
@@ -88,24 +91,31 @@ async def populate_when_ready(
     page population run on the calling (document) thread.  Returns the
     ``DataUI`` or ``None`` when loading failed.
 
-    With a :class:`~dvue.session_persistence.SessionManager` as *session*, the
-    state saved for *user_id* (the browser's cookie identity) is restored into
-    the manager and the UI, and further changes are saved as they happen, so a
-    reload -- or a server restart -- brings the same state back.
+    ``before_build(status)`` is an optional coroutine function awaited first
+    (e.g. to hold the session, with progress text in *status*, until a cache
+    restore finishes).  With a :class:`~dvue.session_persistence.SessionManager`
+    as *session*, the state saved for *user_id* (the browser's cookie identity)
+    is restored into the manager and the UI, and further changes are saved as
+    they happen, so a reload -- or a server restart -- brings the same state back.
     """
     from . import session_persistence as sp
 
+    log = log or logger
     try:
         await asyncio.sleep(0)  # let the shell reach the browser first
+        if before_build is not None:
+            await before_build(status)
         status.object = f"**{prepare_message}**"
         await asyncio.sleep(0)
         started = time.perf_counter()
         saved = {}
+        timings = {}
 
         def _build():
             nonlocal saved
             if session is not None and user_id:
                 saved = session.load_state(user_id) or {}
+            timings["state"] = time.perf_counter() - started
             manager = build_manager()
             if saved:
                 sp.restore(manager, saved)
@@ -120,8 +130,10 @@ async def populate_when_ready(
         if session is not None and user_id:
             ui._before_attach = lambda: sp.restore_ui_before_render(ui, saved)
         ui.populate_page(page)
-        logger.info(
-            "Deferred load: manager %.2fs (worker thread), UI models %.2fs",
+        log.info(
+            "Deferred load: saved state %.2fs, manager %.2fs (worker thread, total %.2fs), UI models %.2fs",
+            timings.get("state", 0.0),
+            built - started - timings.get("state", 0.0),
             built - started,
             time.perf_counter() - built,
         )
@@ -134,27 +146,42 @@ async def populate_when_ready(
             on_ready(ui, manager)
         return ui
     except Exception:
-        logger.error("Loading the application failed:\n%s", traceback.format_exc())
-        status.object = f"**{ERROR_MESSAGE}**"
+        log.error("Loading the application failed:\n%s", traceback.format_exc())
+        status.object = f"**{error_message}**"
         return None
 
 
 def serve_shell_first(
     title,
     build_manager,
-    build_ui,
+    build_ui=None,
     *,
+    ui_class=None,
+    ui_kwargs=None,
     logo=None,
     prepare_message=PREPARE_MESSAGE,
     build_message=BUILD_MESSAGE,
+    error_message=ERROR_MESSAGE,
+    before_build=None,
     on_ready=None,
     session=None,
+    log=None,
 ):
     """App-factory body: serve the shell now and build the app after connect.
 
-    Pass the app's ``SessionManager`` as *session* to restore the user's saved
-    state on reload (see :func:`populate_when_ready`).
+    The UI is made by ``build_ui(manager)``, or -- when that is omitted -- by
+    ``ui_class(manager, **ui_kwargs)`` (``DataUI`` by default).  Pass the app's
+    ``SessionManager`` as *session* to restore the user's saved state on reload
+    (see :func:`populate_when_ready`).
     """
+    if build_ui is None:
+        if ui_class is None:
+            from .dataui import DataUI as ui_class
+        kwargs = dict(ui_kwargs or {})
+
+        def build_ui(manager):
+            return ui_class(manager, **kwargs)
+
     page, status = loading_shell(title, prepare_message, logo)
     user_id = session.current_user_id if session is not None else None
 
@@ -166,9 +193,12 @@ def serve_shell_first(
             build_ui,
             prepare_message=prepare_message,
             build_message=build_message,
+            error_message=error_message,
+            before_build=before_build,
             on_ready=on_ready,
             session=session,
             user_id=user_id,
+            log=log,
         )
 
     pn.state.onload(_on_load)

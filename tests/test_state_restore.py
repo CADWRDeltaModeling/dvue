@@ -191,3 +191,30 @@ def test_deferred_load_restores_and_saves_per_user(monkeypatch):
     second = asyncio.run(load(page2, status2))
     assert second._dataui_manager.scale_factor == 4.0
     assert second.display_table.selection == [1]
+
+def test_deferred_load_restores_the_saved_time_range_into_the_manager(monkeypatch):
+    import datetime as dt
+
+    from dvue import deferred
+
+    store = {"u1": {"time_range": ["2001-03-04T00:00:00", "2002-05-06T00:00:00"]}}
+    session = type(
+        "S",
+        (),
+        {
+            "current_user_id": "u1",
+            "load_state": staticmethod(lambda user: store.get(user, {})),
+            "save_state": staticmethod(lambda user, state: store.__setitem__(user, state)),
+        },
+    )()
+    monkeypatch.setattr(sp, "_run_async", lambda fn: None)
+    page, status = deferred.loading_shell("t")
+
+    ui = asyncio.run(
+        deferred.populate_when_ready(
+            page, status, lambda: _Manager(with_map=False),
+            lambda m: dataui.DataUI(m), session=session, user_id="u1",
+        )
+    )
+
+    assert ui._dataui_manager.time_range == (dt.datetime(2001, 3, 4), dt.datetime(2002, 5, 6))
