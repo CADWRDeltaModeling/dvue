@@ -31,6 +31,7 @@ from test_dataui_page import _Manager  # noqa: E402
 pytestmark = pytest.mark.browser
 
 EXTENSIONS = ("gridstack", "tabulator", "codeeditor")
+BUILT_UIS = []
 
 
 def _free_port():
@@ -63,6 +64,7 @@ def _make_app():
             initial_map_extent=(-122.65, 37.55, -121.15, 38.75),
         )
         ui.populate_page(page)
+        BUILT_UIS.append(ui)
 
     pn.state.onload(_load)
     page.servable()
@@ -136,3 +138,6 @@ def test_shell_then_content_loads_without_model_errors(served_app):
 
     assert state.get("plot") and state.get("canvases", 0) >= 1, "content never replaced the shell"
     assert problems == []
+    # The browser itself reported that it rendered the page (the signal that
+    # session restore waits for instead of a fixed delay).
+    assert BUILT_UIS and BUILT_UIS[-1]._render_probe.rendered is True
