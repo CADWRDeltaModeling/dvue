@@ -338,3 +338,16 @@ class TestAddHeaderButtons:
         assert len(tmpl.modal) == 1
         _button(tmpl.header, "About App").clicks += 1
         assert opened
+
+def test_dataui_defines_no_method_twice():
+    """A second definition silently replaces the first, leaving dead code behind."""
+    import ast
+    import collections
+    import inspect
+
+    tree = ast.parse(inspect.getsource(dataui))
+    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+        names = collections.Counter(
+            n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        )
+        assert {k: v for k, v in names.items() if v > 1} == {}, cls.name

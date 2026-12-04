@@ -170,3 +170,21 @@ def test_custom_error_message_and_logger(served):
 
     assert status.object == "**The app X could not be loaded.**"
     assert any("Loading the application failed" in r for r in records)
+
+def test_no_models_are_created_when_the_session_dies_while_the_manager_builds(served):
+    import threading
+
+    closed = threading.Event()
+
+    def slow_build():
+        served.manager_threads.append(threading.get_ident())
+        closed.set()  # the browser tab was closed / reloaded meanwhile
+        return object()
+
+    page, status = deferred.loading_shell("App")
+    ui = asyncio.run(
+        deferred.populate_when_ready(page, status, slow_build, served.build_ui, closed=closed)
+    )
+
+    assert ui is None
+    assert served.uis == [] and page.main  # nothing built for the dead document
