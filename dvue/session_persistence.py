@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import threading
 import time
 from uuid import uuid4
 
@@ -400,7 +401,7 @@ def restore(mgr, saved: dict) -> None:
     _apply_params(mgr, saved.get("mgr_params"))
 
 
-def restore_ui(ui, saved: dict) -> None:
+def restore_ui(ui, saved: dict, closed=None) -> None:
     """Bring a ``DataUI`` that is already on its page back to the state in *saved*.
 
     Equivalent to :func:`restore_ui_before_render` followed by
@@ -409,7 +410,7 @@ def restore_ui(ui, saved: dict) -> None:
     selection are in place before the browser first renders the widgets.
     """
     restore_ui_before_render(ui, saved)
-    restore_ui_after_render(ui, saved)
+    restore_ui_after_render(ui, saved, closed)
 
 
 def restore_ui_before_render(ui, saved: dict) -> None:
@@ -443,23 +444,62 @@ def restore_ui_before_render(ui, saved: dict) -> None:
     tab = saved.get("sidebar_tab")
     if tabs is not None and isinstance(tab, int) and 0 <= tab < len(tabs):
         tabs.active = tab
-    history = saved.get("display_history") or []
-    if history and getattr(ui, "_replayable_actions", None):
-        ui._display_history = [dict(h) for h in history]
+    # What is re-opened is what stays in the history (and so in later snapshots).
+    if getattr(ui, "_replayable_actions", None):
+        ui._display_history = _plots_to_replay(ui, saved)
 
 
-def restore_ui_after_render(ui, saved: dict) -> None:
-    """Re-open the plots that were showing, one after another, in order."""
-    history = (saved or {}).get("display_history") or []
-    if not history or not getattr(ui, "_replayable_actions", None):
+def _plots_to_replay(ui, saved) -> list:
+    """The saved plots a reload re-opens, per ``DataUI.replay_plots``."""
+    history = [dict(h) for h in (saved or {}).get("display_history") or []]
+    mode = getattr(ui, "replay_plots", "last")
+    if mode == "off":
+        return []
+    return history if mode == "all" else history[-1:]
+
+
+def watch_session():
+    """A ``threading.Event`` that is set when the current browser session is destroyed."""
+    closed = threading.Event()
+    try:
+        pn.state.on_session_destroyed(lambda session_context: closed.set())
+    except Exception:  # no active session (tests, scripts)
+        logger.debug("could not register session-destroyed watcher", exc_info=True)
+    return closed
+
+
+def restore_ui_after_render(ui, saved: dict, closed=None) -> None:
+    """Re-open the saved plots once the browser has rendered the page.
+
+    Waits for the browser's own report that the page is rendered
+    (``DataUI.wait_until_rendered``) rather than a fixed delay; if that never
+    arrives within ``_RENDER_TIMEOUT`` it carries on, since losing the user's
+    plots is worse than a race the delay only ever papered over.  Stops if the
+    session is destroyed (a second reload) before it finishes, and keeps
+    autosave paused meanwhile so a half-restored state is never saved.
+    """
+    entries = _plots_to_replay(ui, saved)
+    if not entries or not getattr(ui, "_replayable_actions", None):
         return
-    keys = saved.get("selection_keys") or []
+    keys = (saved or {}).get("selection_keys") or []
+    closed = closed if closed is not None else watch_session()
+    ui._autosave_paused = True  # before scheduling: nothing may save a half-restored state
 
     async def _replay():
-        import asyncio
-
-        await asyncio.sleep(_CLIENT_RENDER_DELAY)  # let the first render finish
-        await _replay_display(ui, history, keys)
+        finished = False
+        try:
+            wait = getattr(ui, "wait_until_rendered", None)
+            if wait is not None and not await wait(_RENDER_TIMEOUT):
+                logger.warning(
+                    "dvue.session_persistence: no render report from the browser within "
+                    "%.0fs; re-opening plots anyway", _RENDER_TIMEOUT,
+                )
+            finished = await _replay_display(ui, entries, keys, closed)
+        finally:
+            if finished or not closed.is_set():
+                ui._autosave_paused = False
+                if finished and hasattr(ui, "notify_state_changed"):
+                    ui.notify_state_changed()  # save the fully restored state
 
     _run_async(_replay)
 
@@ -469,7 +509,7 @@ def _run_async(coroutine_function) -> None:
     pn.state.execute(coroutine_function)
 
 
-_CLIENT_RENDER_DELAY = 1.5  # seconds
+_RENDER_TIMEOUT = 10.0  # seconds to wait for the browser's "rendered" report
 
 
 def _select(ui, positions) -> None:
@@ -477,11 +517,16 @@ def _select(ui, positions) -> None:
         ui.display_table.selection = positions
 
 
-async def _replay_display(ui, history, final_keys, timeout=120.0):
-    """Re-open the saved plots in order, then put the selection back."""
+async def _replay_display(ui, entries, final_keys, closed, timeout=120.0) -> bool:
+    """Re-open *entries* in order, then put the selection back.
+
+    Returns ``False`` if *closed* was set (the session went away) before it finished.
+    """
     import asyncio
 
-    for entry in history:
+    for entry in entries:
+        if closed.is_set():
+            return False
         callback = ui._replayable_actions.get(entry["action"])
         positions = ui.positions_for_row_keys(entry["keys"])
         if callback is None or not positions:
@@ -491,13 +536,21 @@ async def _replay_display(ui, history, final_keys, timeout=120.0):
         waited = 0.0
         await asyncio.sleep(0.3)
         while ui._display_panel.loading and waited < timeout:
+            if closed.is_set():
+                return False
             await asyncio.sleep(0.3)
             waited += 0.3
+    if closed.is_set():
+        return False
     _select(ui, ui.positions_for_row_keys(final_keys))
+    return True
+
 
 def attach_autosave(mgr, ui, save) -> None:
     """Call ``save(snapshot(mgr, ui))`` whenever the persisted state changes."""
     def _save(*_events):
+        if getattr(ui, "_autosave_paused", False):
+            return
         try:
             save(snapshot(mgr, ui))
         except Exception:
@@ -516,7 +569,6 @@ def attach_autosave(mgr, ui, save) -> None:
     tabs = getattr(ui, "_sidebar_tabs", None)
     if tabs is not None:
         tabs.param.watch(_save, "active")
-
 
 def serve_session_app(
     build_manager_fn,

@@ -83,6 +83,7 @@ async def populate_when_ready(
     on_ready=None,
     session=None,
     user_id=None,
+    closed=None,
     log=None,
 ):
     """Fill the served shell *page*; report failures in the shell.
@@ -97,6 +98,11 @@ async def populate_when_ready(
     as *session*, the state saved for *user_id* (the browser's cookie identity)
     is restored into the manager and the UI, and further changes are saved as
     they happen, so a reload -- or a server restart -- brings the same state back.
+
+    ``closed`` is a ``threading.Event`` set when the browser session is destroyed
+    (see :func:`dvue.session_persistence.watch_session`).  The worker thread cannot
+    be cancelled, but when the session died meanwhile no Panel/Bokeh models are
+    created for the dead document.
     """
     from . import session_persistence as sp
 
@@ -129,6 +135,9 @@ async def populate_when_ready(
 
         manager = await asyncio.to_thread(_build)
         built = time.perf_counter()
+        if closed is not None and closed.is_set():
+            log.info("Session closed while the manager was being built; not building the UI")
+            return None
 
         status.object = f"**{build_message}**"
         await asyncio.sleep(0)
@@ -144,7 +153,7 @@ async def populate_when_ready(
             time.perf_counter() - built,
         )
         if session is not None and user_id:
-            sp.restore_ui_after_render(ui, saved)
+            sp.restore_ui_after_render(ui, saved, closed)
             sp.attach_autosave(
                 manager, ui, lambda state: session.save_state(user_id, state)
             )
@@ -188,8 +197,11 @@ def serve_shell_first(
         def build_ui(manager):
             return ui_class(manager, **kwargs)
 
+    from . import session_persistence as sp
+
     page, status = loading_shell(title, prepare_message, logo)
     user_id = session.current_user_id if session is not None else None
+    closed = sp.watch_session()
 
     async def _on_load():
         await populate_when_ready(
@@ -204,6 +216,7 @@ def serve_shell_first(
             on_ready=on_ready,
             session=session,
             user_id=user_id,
+            closed=closed,
             log=log,
         )
 

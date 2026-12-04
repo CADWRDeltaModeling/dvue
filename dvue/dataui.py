@@ -45,6 +45,7 @@ import logging
 
 import urllib.parse
 from .utils import full_stack
+from .render_probe import RenderProbe
 from .catalog import DataCatalog, DataReference, CatalogView  # noqa: F401 – exposed for subclasses
 from .views import ViewsManager, create_views_tab
 
@@ -699,6 +700,15 @@ class DataUI(param.Parameterized):
     )
     # Plots/tables opened from the action bar, replayed after a reload.
     _MAX_DISPLAY_HISTORY = 5
+    replay_plots = param.Selector(
+        default="last",
+        objects=["last", "all", "off"],
+        doc=(
+            "What a reload re-opens from the plots the visitor had: only the most "
+            "recent one (default), all that were saved, or none. Applications "
+            "choose; it is not a saved user setting."
+        ),
+    )
     # Query-string keys DataUI itself reads/writes (see setup_url_sync and the
     # selection/filter sync); managers add theirs via ``_URL_PARAM_MAP``.
     _URL_QUERY_KEYS = ("vt", "rf", "q", "sel", "flt")
@@ -2746,11 +2756,23 @@ class DataUI(param.Parameterized):
             header.append(self.create_disclaimer_button(None, disclaimer_text))
         header.append(self.create_about_button())
 
+        # Zero-size: the browser sets ``rendered`` once the page is on screen
+        # (see ``wait_until_rendered``).
+        self._render_probe = RenderProbe()
         return {
             "sidebar": [sidebar_view],
-            "main": [self._main_view, self._get_modal()],
+            "main": [self._main_view, self._render_probe, self._get_modal()],
             "header": header,
         }
+
+    async def wait_until_rendered(self, timeout=10.0):
+        """Wait for the browser to report the populated page as rendered.
+
+        Returns ``False`` when no report arrives within *timeout* (a slow client,
+        or no client at all in tests); callers carry on rather than drop work.
+        """
+        probe = getattr(self, "_render_probe", None)
+        return True if probe is None else await probe.wait(timeout)
 
     # Layout options of the page built by ``create_view``/``populate_page``.
     # The drawer is 400 px wide but never wider than the screen, so on a phone

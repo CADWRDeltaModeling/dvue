@@ -24,7 +24,7 @@ def built(ui):
 
 @pytest.fixture(autouse=True)
 def _no_render_delay_and_inline_execute(monkeypatch):
-    monkeypatch.setattr(sp, "_CLIENT_RENDER_DELAY", 0)
+    monkeypatch.setattr(sp, "_RENDER_TIMEOUT", 0.01)  # no browser in unit tests
     monkeypatch.setattr(sp, "_run_async", lambda fn: asyncio.run(fn()))
 
 
@@ -87,7 +87,7 @@ def test_plot_actions_are_recorded_and_replayed_in_order(built):
     def fake_plot(event, ui):
         opened.append(sorted(ui.display_table.selection))
 
-    fresh = dataui.DataUI(_Manager(with_map=False))
+    fresh = dataui.DataUI(_Manager(with_map=False), replay_plots="all")
     fresh.create_view()
     fresh._replayable_actions["Plot"] = fake_plot
     sp.restore_ui(fresh, saved)
@@ -344,3 +344,115 @@ def test_valid_link_value_wins_even_when_it_equals_the_default(built, url_locati
     built.setup_url_sync()
 
     assert built.view_type == "combined"
+
+# ── plot replay ──────────────────────────────────────────────────────────────
+
+
+def _saved_with_two_plots(built):
+    built.display_table.selection = [0]
+    built.record_display_action("Plot")
+    built.display_table.selection = [0, 1]
+    built.record_display_action("Plot")
+    return sp.snapshot(built._dataui_manager, built)
+
+
+def _fresh_ui(**kw):
+    ui = dataui.DataUI(_Manager(with_map=False), **kw)
+    ui.create_view()
+    opened = []
+    ui._replayable_actions["Plot"] = lambda event, u: opened.append(sorted(u.display_table.selection))
+    return ui, opened
+
+
+def test_default_reload_reopens_only_the_most_recent_plot(built):
+    saved = _saved_with_two_plots(built)
+    fresh, opened = _fresh_ui()
+
+    sp.restore_ui(fresh, saved)
+
+    assert opened == [[0, 1]]
+    assert len(fresh._display_history) == 1  # history reflects what is actually open
+
+
+def test_replay_can_be_turned_off(built):
+    saved = _saved_with_two_plots(built)
+    fresh, opened = _fresh_ui(replay_plots="off")
+
+    sp.restore_ui(fresh, saved)
+
+    assert opened == [] and fresh._display_history == []
+    assert sorted(fresh.display_table.selection) == [0, 1]  # the selection still comes back
+
+
+def test_replay_stops_when_the_session_is_destroyed_midway(built):
+    import threading
+
+    saved = _saved_with_two_plots(built)
+    closed = threading.Event()
+    fresh, opened = _fresh_ui(replay_plots="all")
+
+    def first_plot(event, ui):
+        opened.append(sorted(ui.display_table.selection))
+        closed.set()  # the visitor reloaded again while the first plot loads
+
+    fresh._replayable_actions["Plot"] = first_plot
+    saves = []
+    sp.restore_ui_before_render(fresh, saved)
+    sp.attach_autosave(fresh._dataui_manager, fresh, saves.append)  # as in the loader
+
+    sp.restore_ui_after_render(fresh, saved, closed)
+
+    assert opened == [[0]]  # the second plot is not opened
+    assert saves == []  # nor was a half-restored state saved
+
+
+def test_autosave_is_paused_during_replay_and_saves_the_final_state_after(built):
+    saved = _saved_with_two_plots(built)
+    fresh, opened = _fresh_ui(replay_plots="all")
+    saves = []
+    sp.restore_ui_before_render(fresh, saved)
+    sp.attach_autosave(fresh._dataui_manager, fresh, saves.append)  # as in the loader
+
+    sp.restore_ui_after_render(fresh, saved)
+
+    assert opened == [[0], [0, 1]]
+    assert saves and saves[-1]["selection_keys"] == ["ref_0", "ref_1"]  # not an intermediate selection
+    assert len(saves) == 1  # one save when finished, none per intermediate step
+
+
+def test_replay_waits_for_the_browsers_render_report(built, monkeypatch):
+    saved = _saved_with_two_plots(built)
+    fresh, opened = _fresh_ui()
+    monkeypatch.setattr(sp, "_RENDER_TIMEOUT", 5.0)
+    order = []
+
+    async def rendered(timeout):
+        order.append(("waited", timeout, list(opened)))
+        return True
+
+    fresh.wait_until_rendered = rendered
+    sp.restore_ui(fresh, saved)
+
+    assert order == [("waited", 5.0, [])]  # waited before opening anything
+    assert opened == [[0, 1]]
+
+
+def test_render_probe_resolves_when_the_browser_reports_and_times_out_otherwise():
+    from dvue.render_probe import RenderProbe
+
+    async def run():
+        probe = RenderProbe()
+        assert await probe.wait(0.01) is False  # no client
+        asyncio.get_running_loop().call_later(0.01, lambda: setattr(probe, "rendered", True))
+        assert await probe.wait(2.0) is True
+        assert await probe.wait(0.0) is True  # already rendered
+
+    asyncio.run(run())
+
+
+def test_dataui_adds_the_probe_to_the_page_and_defaults_to_last_plot():
+    ui = dataui.DataUI(_Manager(with_map=False))
+    page = ui.create_view()
+
+    assert ui.replay_plots == "last"
+    assert any(m is ui._render_probe for m in page.main)
