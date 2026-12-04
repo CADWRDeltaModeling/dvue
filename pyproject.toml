@@ -43,6 +43,7 @@ dependencies = [
     "cartopy>=0.20.0",
     "colorcet>=3.0.0",
     "click>=8.0.0",
+    "diskcache>=5.0.0",
 ]
 
 [project.optional-dependencies]
