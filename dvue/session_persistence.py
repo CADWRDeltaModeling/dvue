@@ -287,6 +287,40 @@ def _apply_params(obj, values) -> None:
             )
 
 
+def url_query_keys(mgr) -> set:
+    """Names of the URL query parameters the app reads and writes for *mgr*."""
+    from .dataui import DataUI
+
+    return set(DataUI._URL_QUERY_KEYS) | set(getattr(mgr, "_URL_PARAM_MAP", {}).values())
+
+
+def location_params() -> dict:
+    """The current page's query parameters (``{}`` outside a live session)."""
+    try:
+        location = pn.state.location
+        return dict(location.query_params or {}) if location else {}
+    except Exception:
+        return {}
+
+
+def app_url_params(mgr, query_params) -> dict:
+    """The non-empty app parameters of *query_params*, as strings."""
+    keys = url_query_keys(mgr)
+    return {k: str(v) for k, v in (query_params or {}).items() if k in keys and v not in ("", None)}
+
+
+def is_permalink(mgr, query_params, saved) -> bool:
+    """True when the URL is a link someone shared, not the user's own address bar.
+
+    The app writes the options a user changes into the URL, so a plain reload
+    also carries parameters.  Those match the URL stored with the saved state
+    (``saved["url"]``); anything else is a permalink and must win over saved
+    state, otherwise one link would render differently for different people.
+    """
+    url = app_url_params(mgr, query_params)
+    return bool(url) and url != (saved or {}).get("url", {})
+
+
 def snapshot(mgr, ui) -> dict:
     """Return a picklable dict of the current UI state for diskcache storage.
 
@@ -305,7 +339,8 @@ def snapshot(mgr, ui) -> dict:
     dict
         ``time_range`` and ``selection`` (row positions, kept for older
         entries) plus ``mgr_params`` / ``ui_params`` (transform and display
-        options), ``selection_keys`` (row names), ``map_filter_keys``,
+        options), ``selection_keys`` (row names), ``map_filter_keys``, ``url`` (the app's
+        query parameters, to tell a reload from a shared link),
         ``sidebar_tab`` and ``display_history`` (plots opened from the action
         bar).
     """
@@ -330,6 +365,7 @@ def snapshot(mgr, ui) -> dict:
         "ui_params": _param_values(ui, getattr(ui, "_PERSIST_PARAMS", ())),
         "map_filter_keys": map_keys,
         "sidebar_tab": getattr(tabs, "active", None),
+        "url": app_url_params(mgr, location_params()),
         "display_history": [
             {"action": h["action"], "keys": _plain(h["keys"])}
             for h in getattr(ui, "_display_history", [])

@@ -110,6 +110,7 @@ async def populate_when_ready(
         started = time.perf_counter()
         saved = {}
         timings = {}
+        query = sp.location_params()  # read on the document's thread
 
         def _build():
             nonlocal saved
@@ -117,6 +118,11 @@ async def populate_when_ready(
                 saved = session.load_state(user_id) or {}
             timings["state"] = time.perf_counter() - started
             manager = build_manager()
+            if saved and sp.is_permalink(manager, query, saved):
+                # A shared link wins: restoring this visitor's own options would
+                # make the same link look different for different people.
+                log.info("Permalink in the URL; not restoring saved state")
+                saved = {}
             if saved:
                 sp.restore(manager, saved)
             return manager

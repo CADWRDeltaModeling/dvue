@@ -1082,10 +1082,12 @@ class TimeSeriesDataUIManager(DataUIManager):
                 elif isinstance(p_obj, param.Number):
                     val = float(raw)
                 elif isinstance(p_obj, param.Selector):
-                    val = raw if raw in p_obj.objects else default
+                    if raw not in p_obj.objects:
+                        continue  # an invalid link value must not reset the current one
+                    val = raw
                 else:
                     val = raw
-                if val != default:
+                if val != getattr(self, p_name):
                     setattr(self, p_name, val)
             except Exception:
                 pass

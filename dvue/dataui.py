@@ -699,6 +699,9 @@ class DataUI(param.Parameterized):
     )
     # Plots/tables opened from the action bar, replayed after a reload.
     _MAX_DISPLAY_HISTORY = 5
+    # Query-string keys DataUI itself reads/writes (see setup_url_sync and the
+    # selection/filter sync); managers add theirs via ``_URL_PARAM_MAP``.
+    _URL_QUERY_KEYS = ("vt", "rf", "q", "sel", "flt")
 
     def notify_state_changed(self):
         """Tell session persistence that something worth saving changed."""
@@ -1881,10 +1884,12 @@ class DataUI(param.Parameterized):
                 if isinstance(p_obj, param.Boolean):
                     val = raw.lower() in ("true", "1", "yes")
                 elif isinstance(p_obj, param.Selector):
-                    val = raw if raw in p_obj.objects else default
+                    if raw not in p_obj.objects:
+                        continue  # an invalid link value must not reset the current one
+                    val = raw
                 else:
                     val = type(default)(raw) if default is not None else raw
-                if val != default:
+                if val != getattr(self, p_name):
                     setattr(self, p_name, val)
             except Exception:
                 pass

@@ -218,3 +218,129 @@ def test_deferred_load_restores_the_saved_time_range_into_the_manager(monkeypatc
     )
 
     assert ui._dataui_manager.time_range == (dt.datetime(2001, 3, 4), dt.datetime(2002, 5, 6))
+
+# ── permalinks vs saved state ────────────────────────────────────────────────
+
+
+def _session_with(saved):
+    store = {"u1": dict(saved)}
+    return type(
+        "S",
+        (),
+        {
+            "current_user_id": "u1",
+            "load_state": staticmethod(lambda user: store.get(user, {})),
+            "save_state": staticmethod(lambda user, state: store.__setitem__(user, state)),
+        },
+    )(), store
+
+
+def _load(session, monkeypatch, query):
+    from dvue import deferred
+
+    pending = []
+    monkeypatch.setattr(sp, "location_params", lambda: query)
+    monkeypatch.setattr(sp, "_run_async", pending.append)
+
+    async def go():
+        page, status = deferred.loading_shell("t")
+        ui = await deferred.populate_when_ready(
+            page, status, lambda: _Manager(with_map=False),
+            lambda m: dataui.DataUI(m), session=session, user_id="u1",
+        )
+        while pending:
+            await pending.pop()()
+        return ui
+
+    return asyncio.run(go())
+
+
+SAVED = {
+    "mgr_params": {"scale_factor": 3.0},
+    "selection_keys": ["ref_1"],
+    "url": {"sf": "3.0"},
+}
+
+
+def test_plain_reload_without_params_restores_saved_state(monkeypatch):
+    session, _ = _session_with(SAVED)
+
+    ui = _load(session, monkeypatch, {})
+
+    assert ui._dataui_manager.scale_factor == 3.0
+    assert ui.display_table.selection == [1]
+
+
+def test_users_own_reload_with_the_urls_they_saved_restores_state(monkeypatch):
+    # The app writes changed options into the URL, so a reload has params too.
+    session, _ = _session_with(SAVED)
+
+    ui = _load(session, monkeypatch, {"sf": "3.0"})
+
+    assert ui._dataui_manager.scale_factor == 3.0
+    assert ui.display_table.selection == [1]
+
+
+def test_a_link_with_params_beats_the_visitors_saved_state(monkeypatch):
+    session, store = _session_with(SAVED)
+
+    ui = _load(session, monkeypatch, {"sf": "2"})
+
+    # Nothing of the visitor's own state leaks into the link's view...
+    assert ui._dataui_manager.scale_factor == 1.0  # the default; the link sets sf itself
+    assert ui.display_table.selection == []
+    # ...and their saved state is untouched until they change something.
+    assert store["u1"] == SAVED
+    ui.display_table.selection = [0]
+    assert store["u1"]["selection_keys"] == ["ref_0"]
+
+
+def test_non_app_query_params_do_not_make_a_permalink(built):
+    mgr = built._dataui_manager
+    assert not sp.is_permalink(mgr, {"utm_source": "mail", "sf": ""}, SAVED)
+    assert sp.is_permalink(mgr, {"vt": "table"}, SAVED)
+    assert not sp.is_permalink(mgr, {"sf": "3.0"}, SAVED)
+
+
+def test_snapshot_records_the_apps_url_params(built, monkeypatch):
+    monkeypatch.setattr(sp, "location_params", lambda: {"sf": "2", "utm": "x", "vt": "table"})
+    assert sp.snapshot(built._dataui_manager, built)["url"] == {"sf": "2", "vt": "table"}
+
+
+class _FakeLocation:
+    def __init__(self, query):
+        self.query_params = query
+        self.updates = []
+
+    def update_query(self, **kw):
+        self.updates.append(kw)
+
+
+@pytest.fixture
+def url_location(monkeypatch):
+    holder = {}
+    monkeypatch.setattr(type(pn.state), "location", property(lambda self: holder.get("loc")), raising=False)
+
+    def make(query):
+        holder["loc"] = _FakeLocation(query)
+        return holder["loc"]
+
+    return make
+
+
+def test_invalid_selector_value_in_a_link_does_not_reset_the_current_value(built, url_location):
+    built.view_type = "table"  # e.g. restored from saved state
+    url_location({"vt": "bogus"})
+
+    built.setup_url_sync()
+
+    assert built.view_type == "table"
+
+
+def test_valid_link_value_wins_even_when_it_equals_the_default(built, url_location):
+    built.view_type = "table"
+    url_location({"vt": "combined"})  # the default
+
+    built.setup_url_sync()
+
+    assert built.view_type == "combined"
