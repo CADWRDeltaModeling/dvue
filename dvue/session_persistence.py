@@ -66,6 +66,15 @@ _PROCESS_BOOT = int(time.time())
 # the dedicated :func:`health_patterns` route is the supported way to be probed.
 DEFAULT_PROBE_USER_AGENTS = ("alwayson", "healthcheck", "readyforrequest")
 
+# Paths (without slashes, e.g. ``"d1641-compliance"``) of apps that keep no per-visitor state:
+# they are served without the identity cookie.  Updated by every ``install_session_handler`` call.
+_STATELESS_PATHS: set = set()
+
+
+def is_stateless_request(request) -> bool:
+    """True when *request* is for an app registered as stateless (it gets no identity cookie)."""
+    return (request.path or "").strip("/") in _STATELESS_PATHS
+
 
 def is_platform_probe(request, tokens=DEFAULT_PROBE_USER_AGENTS) -> bool:
     """Return True when *request* looks like a platform ping, not a real user."""
@@ -86,6 +95,10 @@ def _make_session_doc_handler(base, cookie_name, probe_tokens):
                 self.set_status(200)
                 self.set_header("Cache-Control", "no-store")
                 self.finish("ok")
+                return
+            if is_stateless_request(self.request):
+                # No identity cookie: nothing about this visitor is stored or looked up.
+                await super().get(*args, **kwargs)
                 return
             user_id = self.get_cookie(self._COOKIE_NAME)
             if not user_id:
@@ -166,6 +179,7 @@ def health_patterns(path: str = "/health", ready_path: "str | None" = None, is_r
 def install_session_handler(
     cookie_name: str = "dvue_user_id",
     probe_user_agents=DEFAULT_PROBE_USER_AGENTS,
+    stateless_paths=(),
 ) -> None:
     """Patch Bokeh's first per-app URL handler to set a persistent user-ID cookie.
 
@@ -194,8 +208,14 @@ def install_session_handler(
     probe_user_agents:
         Lower-case User-Agent substrings identifying platform pings that are
         answered without building the app.
+    stateless_paths:
+        App paths (``"d1641-compliance"``) served without the identity cookie,
+        for dashboards that keep nothing per visitor.  Replaces the previous
+        set on every call, even when the handler is already installed.
     """
     global _handler_installed
+    _STATELESS_PATHS.clear()
+    _STATELESS_PATHS.update(str(p).strip("/") for p in stateless_paths)
     if _handler_installed:
         return
     try:

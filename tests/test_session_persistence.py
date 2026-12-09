@@ -248,6 +248,37 @@ def test_returning_browser_keeps_its_cookie():
     assert handler.set_cookies == []
 
 
+def test_stateless_app_is_served_without_an_identity_cookie():
+    sp._STATELESS_PATHS.clear()
+    sp._STATELESS_PATHS.update({"dash"})
+    try:
+        cls = sp._make_session_doc_handler(
+            _FakeDocHandlerBase, "dvue_user_id", sp.DEFAULT_PROBE_USER_AGENTS
+        )
+        handler = cls("Mozilla/5.0 Chrome/120")
+        handler.request.path = "/dash/"  # trailing slash and all
+        asyncio.run(handler.get())
+        assert handler.served == 1 and handler.set_cookies == []
+        assert "dvue_user_id" not in handler.request.cookies
+
+        other = cls("Mozilla/5.0 Chrome/120")
+        other.request.path = "/datastore"
+        asyncio.run(other.get())
+        assert other.set_cookies == ["dvue_user_id"]  # the stateful apps are unchanged
+    finally:
+        sp._STATELESS_PATHS.clear()
+
+
+def test_install_replaces_the_stateless_paths_on_every_call():
+    try:
+        sp.install_session_handler(stateless_paths=["/a/", "b"])
+        assert sp._STATELESS_PATHS == {"a", "b"}
+        sp.install_session_handler(stateless_paths=["c"])
+        assert sp._STATELESS_PATHS == {"c"}  # even though the handler itself is installed only once
+    finally:
+        sp._STATELESS_PATHS.clear()
+
+
 def test_health_route_is_a_plain_tornado_handler():
     from tornado.testing import AsyncHTTPTestCase
     from tornado.web import Application
