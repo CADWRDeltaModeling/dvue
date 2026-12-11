@@ -65,6 +65,16 @@ def _sanitize_vdim(label: str) -> str:
     return s
 
 
+def _first_curve(element):
+    """Return *element* if it is an ``hv.Curve``, else the first Curve inside it (or None)."""
+    if isinstance(element, hv.Curve):
+        return element
+    try:
+        return next(iter(element.traverse(lambda el: el, [hv.Curve])), None)
+    except Exception:
+        return None
+
+
 _SECONDARY_AXIS_TICK_JS = """
 const rounded = Math.round(tick * 100) / 100;
 return Number.isInteger(rounded) ? rounded.toString() : rounded.toFixed(2);
@@ -2015,8 +2025,11 @@ class TimeSeriesPlotAction(PlotAction):
                 _renamed = []
                 for curve in styled_curves:
                     try:
-                        if curve.vdims:
-                            old_vdim = curve.vdims[0].name
+                        # styled curves may be Overlays (Curve * Scatter, or an
+                        # approved/provisional split); rename via the inner Curve.
+                        inner = _first_curve(curve)
+                        if inner is not None and inner.vdims:
+                            old_vdim = inner.vdims[0].name
                             curve = curve.redim(**{old_vdim: group_vdim})
                     except Exception:
                         pass
@@ -2027,8 +2040,8 @@ class TimeSeriesPlotAction(PlotAction):
                 # shared_axes off — each curve has its own vdim; pick the first
                 # curve's vdim as the hover column (all share the same unit group).
                 first_curve = next(
-                    (el for el in styled_curves if isinstance(el, hv.Curve)),
-                    styled_curves[0] if styled_curves else None,
+                    (c for c in map(_first_curve, styled_curves) if c is not None),
+                    None,
                 )
                 value_col = (
                     first_curve.vdims[0].name

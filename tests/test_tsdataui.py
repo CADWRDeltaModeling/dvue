@@ -1345,6 +1345,15 @@ class TestPlotActionRender:
         assert _sanitize_vdim("") == "value"
         assert _sanitize_vdim("a/b/c") == "a_b_c"
 
+    def test_first_curve_finds_curve_inside_overlay(self):
+        from dvue.tsdataui import _first_curve
+        import holoviews as hv
+        a = hv.Curve([1, 2], vdims=["a"])
+        b = hv.Curve([3, 4], vdims=["a"])
+        assert _first_curve(a) is a
+        assert _first_curve(a * b * hv.Scatter([1, 2], vdims=["a"])).vdims[0].name == "a"
+        assert _first_curve(hv.Scatter([1, 2])) is None
+
     def test_hover_value_label_uses_name_not_unit(self):
         """The hover value row must show the curve name ($name), not the unit group key.
 
