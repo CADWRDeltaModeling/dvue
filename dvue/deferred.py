@@ -33,6 +33,8 @@ import traceback
 import panel as pn
 import panel_material_ui as pmui
 
+from . import hosting
+
 logger = logging.getLogger(__name__)
 
 PREPARE_MESSAGE = "Loading saved metadata..."
@@ -66,7 +68,9 @@ def loading_shell(title, message=PREPARE_MESSAGE, logo=None):
     options = dict(DataUI._PAGE_OPTIONS)
     if logo:
         options["logo"] = logo
-    page = pmui.Page(title=title, sidebar=[sidebar], main=[main], **options)
+    page = pmui.Page(
+        title=title, sidebar=[sidebar], main=[main], header=hosting.home_header(), **options
+    )
     return page, status
 
 

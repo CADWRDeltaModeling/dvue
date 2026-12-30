@@ -339,6 +339,46 @@ class TestAddHeaderButtons:
         _button(tmpl.header, "About App").clicks += 1
         assert opened
 
+
+class TestHostHomeLink:
+    """A host (the portal) configures a link back to its landing page."""
+
+    @pytest.fixture(autouse=True)
+    def _clean(self):
+        from dvue import hosting
+
+        hosting.configure_home(None)
+        yield
+        hosting.configure_home(None)
+
+    @staticmethod
+    def _home_buttons(page):
+        from dvue import hosting
+
+        return [h for h in page.header if hosting.HOME_CSS_CLASS in (getattr(h, "css_classes", None) or [])]
+
+    def test_standalone_apps_have_no_home_link(self):
+        assert self._home_buttons(dataui.DataUI(_Manager()).create_view()) == []
+
+    def test_create_view_and_mobile_view_link_home(self):
+        from dvue import hosting
+
+        hosting.configure_home("/portal/", "All apps")
+        ui = dataui.DataUI(_Manager())
+        (button,) = self._home_buttons(ui.create_view())
+        assert (button.href, button.label) == ("/portal/", "All apps")
+        assert len(self._home_buttons(ui.create_mobile_view())) == 1
+
+    def test_populated_shell_keeps_the_home_link_exactly_once(self):
+        from dvue import deferred, hosting
+
+        hosting.configure_home("/")
+        shell, _ = deferred.loading_shell("App")
+        assert len(self._home_buttons(shell)) == 1
+        dataui.DataUI(_Manager()).populate_page(shell)  # replaces the header with the real one
+        assert len(self._home_buttons(shell)) == 1
+        _button(shell.header, "About App")
+
 def test_dataui_defines_no_method_twice():
     """A second definition silently replaces the first, leaving dead code behind."""
     import ast

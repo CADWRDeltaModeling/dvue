@@ -29,6 +29,7 @@ pn.extension("tabulator", notifications=True, design="material")
 pn.extension("gridstack")  # for GridStack layout
 #
 from . import fullscreen
+from . import hosting
 from . import mui
 from .actions import (
     PlotAction,
@@ -2679,7 +2680,7 @@ class DataUI(param.Parameterized):
 
         # About / Disclaimer buttons live in the header (visible in standalone
         # use); both open the shared dialog, which is rendered inside ``main``.
-        header = []
+        header = hosting.home_header()  # a way back to the host's landing page, if hosted
         disclaimer_text = self._dataui_manager.get_sidebar_disclaimer()
         if disclaimer_text is not None:
             header.append(self.create_disclaimer_button(None, disclaimer_text))
@@ -2971,7 +2972,7 @@ class DataUI(param.Parameterized):
             sidebar_width=300,
             sidebar_open=False,
             main=[*main_items, self._get_modal()],
-            header=[self.create_about_button()],
+            header=[*hosting.home_header(), self.create_about_button()],
         )
         self._template = template
         return template
